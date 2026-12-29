@@ -361,7 +361,16 @@ nav button[aria-current] {
 }
 
 .source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
   margin-top: 10px;
+  font-size: 14px;
+}
+
+.source button {
   font-size: 14px;
 }
 

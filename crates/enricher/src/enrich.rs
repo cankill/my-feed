@@ -6,6 +6,7 @@ use sqlx::PgPool;
 
 use crate::ads;
 use crate::stories::{self, Doc, WINDOW};
+use crate::translate::is_foreign;
 
 const BATCH: i64 = 500;
 
@@ -86,12 +87,14 @@ pub async fn enrich_batch(pool: &PgPool) -> sqlx::Result<Report> {
         let signs = ads::signs(&post.text, &post.links);
         report.ads += usize::from(!signs.is_empty());
         sqlx::query(
-            "UPDATE posts SET ad_signs = $2, story_id = COALESCE(story_id, $3), enriched_at = now()
+            "UPDATE posts SET ad_signs = $2, story_id = COALESCE(story_id, $3),
+                 foreign_text = $4, enriched_at = now()
              WHERE id = $1",
         )
         .bind(post.id)
         .bind(signs)
         .bind(links.get(&post.id))
+        .bind(is_foreign(&post.text))
         .execute(&mut *tx)
         .await?;
     }

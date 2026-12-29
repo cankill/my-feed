@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { AdSign, Media, Post } from './api'
 import { Link } from './Link'
 import { Pictures } from './Pictures'
@@ -41,10 +42,13 @@ const dateFormat = new Intl.DateTimeFormat('ru', {
 })
 
 export function PostView({ post }: { post: Post }) {
-  const { text_first, entities, preview, buttons } = post.layout
+  const { text_first, preview, buttons } = post.layout
+  const [translated, setTranslated] = useState(false)
+  const translation = translated ? post.translation : undefined
   // В посте со ссылкой единственная картинка — это её превью.
   const pictures = preview ? [] : post.pictures
-  const text = post.text && <RichText text={post.text} entities={entities} />
+  const { text: words, entities } = translation ?? { text: post.text, entities: post.layout.entities }
+  const text = words && <RichText key={String(translated)} text={words} entities={entities} />
   return (
     <>
       <header className="post-head">
@@ -64,8 +68,8 @@ export function PostView({ post }: { post: Post }) {
       {preview && (
         <aside className="preview">
           {preview.site && <Link url={preview.url}>{preview.site}</Link>}
-          {preview.title && <strong>{preview.title}</strong>}
-          {preview.description && <p>{preview.description}</p>}
+          {preview.title && <strong>{translation?.title ?? preview.title}</strong>}
+          {preview.description && <p>{translation?.description ?? preview.description}</p>}
           {post.pictures.length > 0 && <Pictures pictures={post.pictures} url={preview.url} />}
         </aside>
       )}
@@ -80,6 +84,11 @@ export function PostView({ post }: { post: Post }) {
       ))}
       <p className="source">
         <Link url={post.url}>Открыть в Telegram</Link>
+        {post.translation && (
+          <button lang="ru" onClick={() => setTranslated(!translated)}>
+            {translated ? 'Оригинал' : 'Перевести'}
+          </button>
+        )}
       </p>
       {post.copies.length > 0 && (
         <div className="copies">

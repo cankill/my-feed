@@ -49,6 +49,14 @@ export interface Picture {
   video: boolean
 }
 
+/** Перевод на русский, сделанный на компьютере. */
+export interface Translation {
+  text: string
+  entities: Entity[]
+  title: string | null
+  description: string | null
+}
+
 export interface Post {
   id: number
   channel: string
@@ -61,6 +69,7 @@ export interface Post {
   ad_signs: AdSign[]
   layout: Layout
   pictures: Picture[]
+  translation?: Translation | null
   /** Общий номер у всех постов об одной новости. */
   story: number
   /** Та же новость в других каналах. */

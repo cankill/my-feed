@@ -33,11 +33,15 @@ services:
     depends_on: { db: { condition: service_healthy } }
     restart: unless-stopped
 
-  # Реклама и повторы. Считает локально, доступа к Telegram у него нет.
+  # Реклама, повторы и перевод. Ключей от Telegram у него нет.
   enricher:
     build: { context: ., target: enricher }
     environment:
       DATABASE_URL: *database-url
+      # Переводит модель в oMLX на этом же компьютере, вне Docker.
+      OMLX_URL: http://host.docker.internal:${OMLX_PORT:-8000}
+      OMLX_KEY: ${OMLX_KEY:-}
+      OMLX_MODEL: ${OMLX_MODEL:-}
     depends_on: { db: { condition: service_healthy } }
     restart: unless-stopped
 

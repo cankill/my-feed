@@ -21,6 +21,7 @@ struct Row {
     story: i64,
     layout: serde_json::Value,
     pictures: Jsonb<Vec<Picture>>,
+    translation: Option<serde_json::Value>,
     copies: Jsonb<Vec<CopyRow>>,
 }
 
@@ -64,6 +65,8 @@ pub struct Post {
     /// Оформление автора в том виде, в каком его сохранил сборщик.
     layout: serde_json::Value,
     pub pictures: Vec<Picture>,
+    /// Перевод на русский, если пост иностранный и уже переведён.
+    translation: Option<serde_json::Value>,
     copies: Vec<Copy>,
 }
 
@@ -82,6 +85,7 @@ impl From<Row> for Post {
             story: row.story,
             layout: row.layout,
             pictures: row.pictures.0,
+            translation: row.translation,
             copies: row
                 .copies
                 .0
@@ -111,7 +115,9 @@ macro_rules! select_post {
     ($reason:literal, $rest:literal) => {
         concat!(
             "SELECT p.id, p.channel_id, c.title, c.username, p.message_id, p.posted_at, p.text,
-                    p.media, p.media_count, p.ad_signs, p.story, p.layout, ",
+                    p.media, p.media_count, p.ad_signs, p.story, p.layout,
+                    CASE WHEN p.translated_from = md5(p.text || p.layout::text)
+                         THEN p.translation END AS translation, ",
             $reason,
             " AS reason,
                     (SELECT COALESCE(json_agg(json_build_object(
