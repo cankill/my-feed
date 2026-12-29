@@ -89,6 +89,7 @@ export function Feed({ onError }: { onError(error: unknown): void }) {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'ArrowLeft') card.current?.fly('trash')
       if (event.key === 'ArrowRight') card.current?.fly('like')
+      if (event.key === 'ArrowUp') card.current?.fly('read')
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -144,13 +145,20 @@ export function Feed({ onError }: { onError(error: unknown): void }) {
         >
           Исключить
         </button>
+        <button disabled={!last} onClick={undo}>
+          Отменить
+        </button>
       </div>
       <div className="actions">
         <button className="trash" disabled={!top} onClick={() => card.current?.fly('trash')}>
           В мусорку
         </button>
-        <button disabled={!last} onClick={undo}>
-          Отменить
+        <button
+          disabled={!top}
+          title="Убрать из ленты, на обучение не влияет"
+          onClick={() => card.current?.fly('read')}
+        >
+          Прочитано
         </button>
         <button className="like" disabled={!top} onClick={() => card.current?.fly('like')}>
           В любимое

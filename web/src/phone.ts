@@ -8,6 +8,7 @@
 import {
   type Backend,
   type FeedPage,
+  type Listed,
   type Post,
   type Reason,
   type Verdict,
@@ -292,7 +293,7 @@ function view() {
     .filter((p) => !latest.get(p.story)?.verdict)
     .sort((a, b) => Date.parse(b.posted_at) - Date.parse(a.posted_at) || b.id - a.id)
 
-  const swiped = (verdict: Verdict) => {
+  const swiped = (verdict: Listed) => {
     const fresh = [...latest.values()]
       .filter((a) => a.verdict === verdict)
       .sort((a, b) => b.at - a.at)

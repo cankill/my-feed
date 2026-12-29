@@ -16,6 +16,13 @@
   margin: 0;
 }
 
+/* Прокручиваются только посты и списки, сама страница стоит на месте. */
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+}
+
 body {
   background: var(--page);
   color: var(--ink);
@@ -26,7 +33,8 @@ body {
 #root {
   display: flex;
   flex-direction: column;
-  height: var(--tg-viewport-stable-height, 100dvh);
+  /* Вне Telegram его скрипт задаёт 100vh, и низ уходит под панель Safari. */
+  height: min(100dvh, var(--tg-viewport-stable-height, 100dvh));
   max-width: 560px;
   margin: 0 auto;
   padding: env(safe-area-inset-top) 12px max(12px, env(safe-area-inset-bottom));
@@ -112,7 +120,7 @@ nav button[aria-current] {
   cursor: grab;
 }
 
-/* Вбок двигаем карточку сами, вверх и вниз прокручивает браузер. */
+/* Вбок двигаем карточку сами, вверх и вниз прокручивает браузер. Исключение — в Card.tsx. */
 .card,
 .card-body {
   touch-action: pan-y;
@@ -127,6 +135,7 @@ nav button[aria-current] {
 .card-body {
   height: 100%;
   overflow-y: auto;
+  overscroll-behavior: none;
   padding: 18px;
 }
 
@@ -148,6 +157,13 @@ nav button[aria-current] {
 
 .stamp.trash {
   right: 14px;
+}
+
+.stamp.read {
+  top: auto;
+  bottom: 14px;
+  left: 50%;
+  translate: -50%;
 }
 
 .like {

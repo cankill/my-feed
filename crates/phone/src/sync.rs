@@ -88,7 +88,7 @@ impl Phone {
                 Some(verdict) => {
                     let reason = match verdict {
                         Verdict::Trash => action.reason,
-                        Verdict::Like => None,
+                        Verdict::Like | Verdict::Read => None,
                     };
                     posts::swipe(&self.pool, action.id, verdict, reason).await?;
                 }
@@ -199,12 +199,21 @@ mod tests {
         assert_eq!(feed["like"][0]["id"], 2);
         assert_eq!(feed["applied"].as_array().unwrap().len(), 2);
 
+        let read = json!({"key": "r", "at": 3, "id": 1, "verdict": "read"});
+        from_phone(&phone, json!([read])).await;
+        assert_eq!(phone.pull().await.unwrap(), 1);
+        phone.push().await.unwrap();
+        let feed = published(&phone).await;
+        assert_eq!(feed["remaining"], 0);
+        assert_eq!(feed["trash"].as_array().unwrap().len(), 1);
+        assert_eq!(feed["like"].as_array().unwrap().len(), 1);
+
         // Телефон прислал старые решения вместе с отменой: старые второй раз не применяем.
-        let undo = json!({"key": "c", "at": 3, "id": 3, "verdict": null});
+        let undo = json!({"key": "c", "at": 4, "id": 3, "verdict": null});
         from_phone(&phone, json!([trash, like, undo])).await;
         assert_eq!(phone.pull().await.unwrap(), 1);
         phone.push().await.unwrap();
-        assert_eq!(published(&phone).await["remaining"], 2);
+        assert_eq!(published(&phone).await["remaining"], 1);
 
         assert_eq!(fake.sent(), 2, "файлы меняются на месте, чат не засоряется");
     }

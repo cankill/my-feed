@@ -1,4 +1,7 @@
-export type Verdict = 'like' | 'trash'
+/** `read` — просто прочитал: пост уходит из ленты, но на обучение не влияет. */
+export type Verdict = 'like' | 'trash' | 'read'
+/** Решения, у которых есть свой список. */
+export type Listed = Exclude<Verdict, 'read'>
 export type Reason = 'ad' | 'exclude' | 'off_topic' | 'seen'
 export type Media = 'photo' | 'video' | 'audio' | 'file' | 'poll' | 'other'
 
@@ -41,7 +44,7 @@ export interface Backend {
   loginLabel: string | null
   saveLogin(text: string): void
   loadFeed(after?: number): Promise<FeedPage>
-  loadSwiped(verdict: Verdict, after?: number): Promise<Post[]>
+  loadSwiped(verdict: Listed, after?: number): Promise<Post[]>
   swipe(id: number, verdict: Verdict, reason?: Reason): Promise<unknown>
   undoSwipe(id: number): Promise<unknown>
   /** Сообщает, сколько решений ещё не отправлено. */

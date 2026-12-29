@@ -147,6 +147,8 @@ pub async fn feed(pool: &PgPool, after: Option<i64>, limit: i64) -> sqlx::Result
 pub enum Verdict {
     Like,
     Trash,
+    /// Просто прочитано: для обучения такой пост ничего не значит.
+    Read,
 }
 
 impl Verdict {
@@ -154,6 +156,7 @@ impl Verdict {
         match self {
             Self::Like => "like",
             Self::Trash => "trash",
+            Self::Read => "read",
         }
     }
 }
@@ -214,7 +217,7 @@ pub async fn undo(pool: &PgPool, id: i64) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Любимое или мусорка, последние решения первыми.
+/// Посты с этим решением, последние решения первыми.
 pub async fn swiped(
     pool: &PgPool,
     verdict: Verdict,

@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
-import { type Post, type Verdict, reasons } from './api'
+import { type Listed, type Post, reasons } from './api'
 import { backend } from './backend'
 import { PostView } from './PostView'
 
 const PAGE = 20
 
 interface Props {
-  verdict: Verdict
+  verdict: Listed
   onError(error: unknown): void
 }
 

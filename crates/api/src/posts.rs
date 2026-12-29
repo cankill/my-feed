@@ -57,7 +57,7 @@ pub async fn swipe(
     Path(id): Path<i64>,
     Json(swipe): Json<Swipe>,
 ) -> Result<StatusCode, ApiError> {
-    if matches!(swipe.verdict, Verdict::Like) && swipe.reason.is_some() {
+    if !matches!(swipe.verdict, Verdict::Trash) && swipe.reason.is_some() {
         return Ok(StatusCode::UNPROCESSABLE_ENTITY);
     }
     let found = posts::swipe(&pool, id, swipe.verdict, swipe.reason).await?;
