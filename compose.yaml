@@ -1,0 +1,69 @@
+name: myfeed
+
+x-database-url: &database-url postgres://feed:${POSTGRES_PASSWORD:?заполните .env}@db:5432/feed
+
+services:
+  db:
+    # pgvector понадобится на этапе с ИИ, поэтому образ сразу с ним.
+    image: pgvector/pgvector:pg18
+    environment:
+      POSTGRES_USER: feed
+      POSTGRES_DB: feed
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes: [db:/var/lib/postgresql]
+    ports: ["127.0.0.1:${DB_PORT:-5433}:5432"]
+    healthcheck:
+      test: pg_isready -h 127.0.0.1 -U feed
+      interval: 2s
+      retries: 30
+    restart: unless-stopped
+
+  # Ключи Telegram видит только сборщик, а API — только то, что нужно для входа в ленту.
+  collector:
+    build: { context: ., target: collector }
+    environment:
+      DATABASE_URL: *database-url
+      TG_API_ID: ${TG_API_ID}
+      TG_API_HASH: ${TG_API_HASH}
+      SESSION_KEY: ${SESSION_KEY}
+      POLL_MINUTES: ${POLL_MINUTES:-10}
+    volumes: [session:/data]
+    depends_on: { db: { condition: service_healthy } }
+    restart: unless-stopped
+
+  # Реклама и повторы. Считает локально, доступа к Telegram у него нет.
+  enricher:
+    build: { context: ., target: enricher }
+    environment:
+      DATABASE_URL: *database-url
+    depends_on: { db: { condition: service_healthy } }
+    restart: unless-stopped
+
+  # Обмен с телефоном через бота. Включается строкой COMPOSE_PROFILES=phone в .env.
+  phone:
+    profiles: [phone]
+    build: { context: ., target: phone }
+    environment:
+      DATABASE_URL: *database-url
+      BOT_TOKEN: ${BOT_TOKEN}
+      OWNER_ID: ${OWNER_ID}
+      FEED_KEY: ${FEED_KEY:-}
+      CHANNEL_ID: ${CHANNEL_ID:-}
+      PAGE_URL: ${PAGE_URL:-}
+    depends_on: { db: { condition: service_healthy } }
+    restart: unless-stopped
+
+  api:
+    build: { context: ., target: api }
+    environment:
+      DATABASE_URL: *database-url
+      OWNER_ID: ${OWNER_ID}
+      LOCAL_KEY: ${LOCAL_KEY}
+      BOT_TOKEN: ${BOT_TOKEN}
+    ports: ["127.0.0.1:${FEED_PORT:-8080}:8080"]
+    depends_on: { db: { condition: service_healthy } }
+    restart: unless-stopped
+
+volumes:
+  db:
+  session:

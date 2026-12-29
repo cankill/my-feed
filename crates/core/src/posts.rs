@@ -1,0 +1,242 @@
+//! Лента, свайпы и списки разобранного. Общее для браузера и телефона.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::types::Json as Jsonb;
+use sqlx::{FromRow, PgPool};
+
+#[derive(FromRow)]
+struct Row {
+    id: i64,
+    channel_id: i64,
+    title: String,
+    username: Option<String>,
+    message_id: i32,
+    posted_at: DateTime<Utc>,
+    text: String,
+    media: Option<String>,
+    media_count: i32,
+    reason: Option<String>,
+    ad_signs: Vec<String>,
+    story: i64,
+    copies: Jsonb<Vec<CopyRow>>,
+}
+
+#[derive(Deserialize)]
+struct CopyRow {
+    channel_id: i64,
+    title: String,
+    username: Option<String>,
+    message_id: i32,
+}
+
+/// Та же новость в другом канале.
+#[derive(Serialize)]
+pub struct Copy {
+    channel: String,
+    url: String,
+}
+
+#[derive(Serialize)]
+pub struct Post {
+    id: i64,
+    channel: String,
+    url: String,
+    posted_at: DateTime<Utc>,
+    text: String,
+    media: Option<String>,
+    media_count: i32,
+    reason: Option<String>,
+    ad_signs: Vec<String>,
+    /// Общий номер у всех постов об одной новости.
+    story: i64,
+    copies: Vec<Copy>,
+}
+
+impl From<Row> for Post {
+    fn from(row: Row) -> Self {
+        Self {
+            id: row.id,
+            url: crate::post_url(row.channel_id, row.username.as_deref(), row.message_id),
+            channel: row.title,
+            posted_at: row.posted_at,
+            text: row.text,
+            media: row.media,
+            media_count: row.media_count,
+            reason: row.reason,
+            ad_signs: row.ad_signs,
+            story: row.story,
+            copies: row
+                .copies
+                .0
+                .into_iter()
+                .map(|c| Copy {
+                    url: crate::post_url(c.channel_id, c.username.as_deref(), c.message_id),
+                    channel: c.title,
+                })
+                .collect(),
+        }
+    }
+}
+
+fn to_posts(rows: Vec<Row>) -> Vec<Post> {
+    rows.into_iter().map(Post::from).collect()
+}
+
+#[derive(Serialize)]
+pub struct Feed {
+    pub posts: Vec<Post>,
+    /// Сколько всего постов ещё не разобрано.
+    pub remaining: i64,
+}
+
+/// Поля карточки. `p` — пост, `c` — его канал.
+macro_rules! select_post {
+    ($reason:literal, $rest:literal) => {
+        concat!(
+            "SELECT p.id, p.channel_id, c.title, c.username, p.message_id, p.posted_at, p.text,
+                    p.media, p.media_count, p.ad_signs, p.story, ",
+            $reason,
+            " AS reason,
+                    (SELECT COALESCE(json_agg(json_build_object(
+                                'channel_id', o.channel_id, 'title', oc.title,
+                                'username', oc.username, 'message_id', o.message_id)
+                                ORDER BY o.posted_at, o.id), '[]')
+                     FROM posts o JOIN channels oc ON oc.id = o.channel_id
+                     WHERE o.story = p.story AND o.id <> p.id) AS copies ",
+            $rest
+        )
+    };
+}
+
+/// Неразобранные новости, свежие первыми. Новость показываем один раз, самым ранним постом.
+/// Свайп любого из её постов закрывает новость целиком, вместе с будущими повторами.
+pub async fn feed(pool: &PgPool, after: Option<i64>, limit: i64) -> sqlx::Result<Feed> {
+    let rows: Vec<Row> = sqlx::query_as(select_post!(
+        "NULL",
+        "FROM posts p JOIN channels c ON c.id = p.channel_id
+         WHERE NOT EXISTS (SELECT 1 FROM posts e
+                           WHERE e.story = p.story
+                             AND (e.posted_at, e.id) < (p.posted_at, p.id))
+           AND NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
+                           WHERE m.story = p.story)
+           AND ($1::bigint IS NULL
+                OR (p.posted_at, p.id) < (SELECT posted_at, id FROM posts WHERE id = $1))
+         ORDER BY p.posted_at DESC, p.id DESC
+         LIMIT $2"
+    ))
+    .bind(after)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    let remaining = sqlx::query_scalar(
+        "SELECT count(DISTINCT p.story) FROM posts p
+         WHERE NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
+                           WHERE m.story = p.story)",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(Feed {
+        posts: to_posts(rows),
+        remaining,
+    })
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Like,
+    Trash,
+}
+
+impl Verdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Like => "like",
+            Self::Trash => "trash",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    Ad,
+    /// Тема надоела: больше не показывать похожее.
+    Exclude,
+    OffTopic,
+    Seen,
+}
+
+impl Reason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ad => "ad",
+            Self::Exclude => "exclude",
+            Self::OffTopic => "off_topic",
+            Self::Seen => "seen",
+        }
+    }
+}
+
+/// Повторный свайп заменяет прежний: так же позже добавляется причина.
+///
+/// Возвращает `false`, если такого поста нет.
+pub async fn swipe(
+    pool: &PgPool,
+    id: i64,
+    verdict: Verdict,
+    reason: Option<Reason>,
+) -> sqlx::Result<bool> {
+    let saved = sqlx::query(
+        "INSERT INTO swipes (post_id, verdict, reason)
+         SELECT id, $2, $3 FROM posts WHERE id = $1
+         ON CONFLICT (post_id) DO UPDATE
+             SET verdict = excluded.verdict, reason = excluded.reason, swiped_at = now()",
+    )
+    .bind(id)
+    .bind(verdict.as_str())
+    .bind(reason.map(Reason::as_str))
+    .execute(pool)
+    .await?;
+    Ok(saved.rows_affected() > 0)
+}
+
+/// Возвращает новость в ленту, даже если до склейки разобрали несколько её постов.
+pub async fn undo(pool: &PgPool, id: i64) -> sqlx::Result<()> {
+    sqlx::query(
+        "DELETE FROM swipes s USING posts m, posts p
+         WHERE p.id = $1 AND m.story = p.story AND s.post_id = m.id",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Любимое или мусорка, последние решения первыми.
+pub async fn swiped(
+    pool: &PgPool,
+    verdict: Verdict,
+    after: Option<i64>,
+    limit: i64,
+) -> sqlx::Result<Vec<Post>> {
+    let rows: Vec<Row> = sqlx::query_as(select_post!(
+        "s.reason",
+        "FROM swipes s
+         JOIN posts p ON p.id = s.post_id
+         JOIN channels c ON c.id = p.channel_id
+         WHERE s.verdict = $1
+           AND ($2::bigint IS NULL
+                OR (s.swiped_at, s.post_id) <
+                   (SELECT swiped_at, post_id FROM swipes WHERE post_id = $2))
+         ORDER BY s.swiped_at DESC, s.post_id DESC
+         LIMIT $3"
+    ))
+    .bind(verdict.as_str())
+    .bind(after)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(to_posts(rows))
+}

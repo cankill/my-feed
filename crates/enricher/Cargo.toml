@@ -1,0 +1,17 @@
+[package]
+name = "enricher"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+feed-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+dotenvy.workspace = true
+regex = "1"
+rust-stemmers = "2"
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

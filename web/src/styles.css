@@ -1,0 +1,275 @@
+/* Внутри Telegram цвета берутся из темы пользователя, в браузере — запасные. */
+:root {
+  color-scheme: light dark;
+  --page: var(--tg-theme-secondary-bg-color, light-dark(#eef1f4, #101418));
+  --surface: var(--tg-theme-bg-color, light-dark(#ffffff, #1b2127));
+  --ink: var(--tg-theme-text-color, light-dark(#16202a, #e8edf2));
+  --muted: var(--tg-theme-hint-color, light-dark(#5d6b78, #94a1ad));
+  --link: var(--tg-theme-link-color, light-dark(#1769c2, #6cb2ff));
+  --like: light-dark(#13774a, #58c796);
+  --trash: light-dark(#b3362b, #ff8a7d);
+  --line: color-mix(in srgb, var(--ink) 14%, transparent);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+}
+
+body {
+  background: var(--page);
+  color: var(--ink);
+  font: 16px/1.5 system-ui, sans-serif;
+  overscroll-behavior: none;
+}
+
+#root {
+  display: flex;
+  flex-direction: column;
+  height: var(--tg-viewport-stable-height, 100dvh);
+  max-width: 560px;
+  margin: 0 auto;
+  padding: env(safe-area-inset-top) 12px max(12px, env(safe-area-inset-bottom));
+}
+
+button {
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
+a {
+  color: var(--link);
+  overflow-wrap: anywhere;
+}
+
+nav {
+  display: flex;
+  gap: 4px;
+  padding: 8px 0;
+}
+
+nav button {
+  flex: 1;
+  border-color: transparent;
+  background: none;
+  color: var(--muted);
+}
+
+nav button[aria-current] {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.error {
+  color: var(--trash);
+}
+
+.feed {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.count {
+  min-height: 1.5em;
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+}
+
+.stack {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  margin: 8px 0;
+}
+
+.card {
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  user-select: none;
+  cursor: grab;
+}
+
+/* Вбок двигаем карточку сами, вверх и вниз прокручивает браузер. */
+.card,
+.card-body {
+  touch-action: pan-y;
+}
+
+.card.under {
+  transform: translateY(8px) scale(0.96);
+  transform-origin: bottom;
+  color: var(--muted);
+}
+
+.card-body {
+  height: 100%;
+  overflow-y: auto;
+  padding: 18px;
+}
+
+.stamp {
+  position: absolute;
+  top: 14px;
+  z-index: 1;
+  padding: 4px 12px;
+  border: 2px solid currentcolor;
+  border-radius: 8px;
+  background: var(--surface);
+  font-weight: 700;
+  pointer-events: none;
+}
+
+.stamp.like {
+  left: 14px;
+}
+
+.stamp.trash {
+  right: 14px;
+}
+
+.like {
+  color: var(--like);
+}
+
+.trash {
+  color: var(--trash);
+}
+
+.post-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.post-head time {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.media {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.ad {
+  margin-top: 8px;
+  color: var(--trash);
+  font-size: 14px;
+}
+
+.copies {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.copies ul {
+  padding-left: 18px;
+}
+
+.text {
+  margin: 12px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.reasons,
+.actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* Место под причины занято всегда, чтобы кнопки не прыгали под пальцем. */
+.reasons {
+  align-items: center;
+  min-height: 44px;
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.actions + .actions {
+  margin-top: 8px;
+}
+
+.reasons button,
+.actions button {
+  flex: 1;
+  padding: 0 6px;
+}
+
+.reasons button {
+  font-size: 14px;
+}
+
+.reasons button[aria-pressed='true'] {
+  border-color: currentcolor;
+  color: var(--trash);
+}
+
+.empty {
+  display: grid;
+  gap: 12px;
+  place-content: center;
+  height: 100%;
+  color: var(--muted);
+  text-align: center;
+}
+
+.empty input {
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+
+.list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.item {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+.item button {
+  display: block;
+  margin-top: 12px;
+}

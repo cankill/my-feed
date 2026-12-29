@@ -1,0 +1,291 @@
+//! Один обход: какие каналы обновились, что в них нового, запись в базу.
+
+use std::time::Duration;
+
+use sqlx::PgPool;
+
+use crate::source::{Batch, Channel, Source, SourceError};
+
+pub struct Limits {
+    /// Сколько последних постов взять из канала, который видим впервые.
+    pub first_time: usize,
+    /// Сколько новых постов брать за раз. Остаток заберёт следующий обход.
+    pub per_pass: usize,
+    /// Пауза между каналами, чтобы не частить запросами.
+    pub pause: Duration,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub channels: usize,
+    pub posts: usize,
+    pub failed: usize,
+}
+
+/// Ошибка одного канала не мешает остальным. Просьба подождать и потеря сессии
+/// прерывают обход: дальше запросы только навредят.
+pub async fn sync_once(
+    pool: &PgPool,
+    source: &impl Source,
+    limits: &Limits,
+) -> Result<Report, SourceError> {
+    let channels = source.channels().await?;
+    let mut report = Report {
+        channels: channels.len(),
+        ..Report::default()
+    };
+
+    for channel in &channels {
+        let last_id = save_channel(pool, channel).await.map_err(db)?;
+        if channel.latest_message_id <= last_id {
+            continue;
+        }
+        let (after, limit) = match last_id {
+            0 => (None, limits.first_time),
+            id => (Some(id), limits.per_pass),
+        };
+        match source.posts(channel.id, after, limit).await {
+            Ok(batch) => report.posts += save_batch(pool, channel, batch).await.map_err(db)?,
+            Err(SourceError::Other(e)) => {
+                tracing::warn!(channel = channel.title, "канал пропущен: {e:#}");
+                report.failed += 1;
+            }
+            Err(stop) => return Err(stop),
+        }
+        tokio::time::sleep(limits.pause).await;
+    }
+    Ok(report)
+}
+
+fn db(error: sqlx::Error) -> SourceError {
+    SourceError::Other(anyhow::Error::from(error).context("ошибка базы"))
+}
+
+async fn save_channel(pool: &PgPool, channel: &Channel) -> sqlx::Result<i32> {
+    sqlx::query_scalar(
+        "INSERT INTO channels (id, title, username) VALUES ($1, $2, $3)
+         ON CONFLICT (id) DO UPDATE SET title = excluded.title, username = excluded.username
+         RETURNING last_message_id",
+    )
+    .bind(channel.id)
+    .bind(&channel.title)
+    .bind(&channel.username)
+    .fetch_one(pool)
+    .await
+}
+
+/// Посты и отметка «прочитано до» пишутся вместе, поэтому после сбоя
+/// ничего не теряется и не задваивается.
+async fn save_batch(pool: &PgPool, channel: &Channel, batch: Batch) -> sqlx::Result<usize> {
+    let mut tx = pool.begin().await?;
+    let mut added = 0;
+    for post in &batch.posts {
+        // xmax = 0 только у новой строки; у части уже известного альбома — нет.
+        let is_new: bool = sqlx::query_scalar(
+            "INSERT INTO posts
+                 (channel_id, message_id, grouped_id, posted_at, text, media, media_count, links)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (channel_id, grouped_id) DO UPDATE SET
+                 text = CASE WHEN posts.text = '' THEN excluded.text ELSE posts.text END,
+                 media = COALESCE(posts.media, excluded.media),
+                 media_count = posts.media_count + excluded.media_count,
+                 links = posts.links || excluded.links,
+                 -- Подпись могла прийти только сейчас: метки надо пересчитать.
+                 enriched_at = NULL
+             RETURNING xmax = 0",
+        )
+        .bind(channel.id)
+        .bind(post.message_id)
+        .bind(post.grouped_id)
+        .bind(post.posted_at)
+        .bind(&post.text)
+        .bind(post.media.map(|m| m.as_str()))
+        .bind(i32::from(post.media.is_some()))
+        .bind(&post.links)
+        .fetch_one(&mut *tx)
+        .await?;
+        added += usize::from(is_new);
+    }
+    // Пустой ответ значит, что новые сообщения уже удалены: второй раз их не ищем.
+    let last_seen = batch.last_seen_id.unwrap_or(channel.latest_message_id);
+    sqlx::query(
+        "UPDATE channels SET last_message_id = GREATEST(last_message_id, $2) WHERE id = $1",
+    )
+    .bind(channel.id)
+    .bind(last_seen)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(added)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    use anyhow::anyhow;
+    use chrono::DateTime;
+
+    use super::*;
+    use crate::source::{MediaKind, Post};
+
+    const LIMITS: Limits = Limits {
+        first_time: 2,
+        per_pass: 3,
+        pause: Duration::ZERO,
+    };
+
+    #[derive(Default)]
+    struct Fake {
+        channels: Vec<Channel>,
+        posts: Vec<(i64, Post)>,
+        broken: HashSet<i64>,
+        flood: HashSet<i64>,
+        reads: Mutex<Vec<i64>>,
+    }
+
+    impl Fake {
+        fn channel(mut self, id: i64, messages: impl IntoIterator<Item = Post>) -> Self {
+            let posts: Vec<_> = messages.into_iter().map(|p| (id, p)).collect();
+            self.channels.push(Channel {
+                id,
+                title: format!("Канал {id}"),
+                username: None,
+                latest_message_id: posts.last().map_or(0, |(_, p)| p.message_id),
+            });
+            self.posts.extend(posts);
+            self
+        }
+    }
+
+    impl Source for Fake {
+        async fn channels(&self) -> Result<Vec<Channel>, SourceError> {
+            Ok(self.channels.clone())
+        }
+
+        async fn posts(
+            &self,
+            channel_id: i64,
+            after: Option<i32>,
+            limit: usize,
+        ) -> Result<Batch, SourceError> {
+            self.reads.lock().unwrap().push(channel_id);
+            if self.broken.contains(&channel_id) {
+                return Err(anyhow!("нет доступа").into());
+            }
+            if self.flood.contains(&channel_id) {
+                return Err(SourceError::Wait(Duration::from_secs(300)));
+            }
+            let all: Vec<Post> = self
+                .posts
+                .iter()
+                .filter(|(id, p)| *id == channel_id && p.message_id > after.unwrap_or(0))
+                .map(|(_, p)| p.clone())
+                .collect();
+            let posts = match after {
+                Some(_) => all.into_iter().take(limit).collect(),
+                None => all[all.len().saturating_sub(limit)..].to_vec(),
+            };
+            Ok(Batch {
+                last_seen_id: posts.last().map(|p| p.message_id),
+                posts,
+            })
+        }
+    }
+
+    fn post(id: i32) -> Post {
+        Post {
+            message_id: id,
+            grouped_id: None,
+            posted_at: DateTime::from_timestamp(1_800_000_000 + i64::from(id), 0).unwrap(),
+            text: format!("Пост {id}"),
+            links: Vec::new(),
+            media: None,
+        }
+    }
+
+    fn photo(id: i32, album: i64, text: &str) -> Post {
+        Post {
+            grouped_id: Some(album),
+            text: text.into(),
+            media: Some(MediaKind::Photo),
+            ..post(id)
+        }
+    }
+
+    async fn message_ids(pool: &PgPool) -> Vec<i32> {
+        sqlx::query_scalar("SELECT message_id FROM posts ORDER BY channel_id, message_id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn takes_recent_posts_first_then_only_new_ones(pool: PgPool) {
+        let source = Fake::default().channel(1, (1..=5).map(post));
+        let report = sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert_eq!(report.posts, 2);
+        assert_eq!(message_ids(&pool).await, [4, 5]);
+
+        // Ничего нового: канал даже не читаем.
+        let report = sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert_eq!(report.posts, 0);
+        assert_eq!(source.reads.lock().unwrap().len(), 1);
+
+        // Новых больше, чем берём за раз: второй обход забирает остаток.
+        let source = Fake::default().channel(1, (1..=9).map(post));
+        sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert_eq!(message_ids(&pool).await, [4, 5, 6, 7, 8]);
+        sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert_eq!(message_ids(&pool).await, [4, 5, 6, 7, 8, 9]);
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn album_is_one_post_even_across_passes(pool: PgPool) {
+        let mut messages = vec![post(1), post(2)];
+        let source = Fake::default().channel(1, messages.clone());
+        sync_once(&pool, &source, &LIMITS).await.unwrap();
+
+        // Три за обход: альбом 4–6 разрывается между двумя обходами.
+        messages.extend([
+            post(3),
+            photo(4, 77, ""),
+            photo(5, 77, "Подпись"),
+            photo(6, 77, ""),
+        ]);
+        let source = Fake::default().channel(1, messages);
+        let first = sync_once(&pool, &source, &LIMITS).await.unwrap();
+        let second = sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert_eq!((first.posts, second.posts), (2, 0));
+
+        let album: (i32, String, i32) =
+            sqlx::query_as("SELECT message_id, text, media_count FROM posts WHERE grouped_id = 77")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(album, (4, "Подпись".into(), 3));
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn broken_channel_does_not_stop_others(pool: PgPool) {
+        let mut source = Fake::default().channel(1, [post(1)]).channel(2, [post(2)]);
+        source.broken.insert(1);
+        let report = sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert_eq!((report.failed, report.posts), (1, 1));
+
+        // Канал починился — его посты не потеряны.
+        source.broken.clear();
+        let report = sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert_eq!((report.failed, report.posts), (0, 1));
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn flood_wait_stops_the_pass(pool: PgPool) {
+        let mut source = Fake::default().channel(1, [post(1)]).channel(2, [post(2)]);
+        source.flood.insert(1);
+        let result = sync_once(&pool, &source, &LIMITS).await;
+        assert!(matches!(result, Err(SourceError::Wait(d)) if d.as_secs() == 300));
+        assert_eq!(*source.reads.lock().unwrap(), [1]);
+    }
+}

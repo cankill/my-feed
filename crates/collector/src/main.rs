@@ -1,0 +1,98 @@
+mod session;
+mod source;
+mod sync;
+mod telegram;
+
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use feed_core::{optional_env, required_env};
+use tokio::signal::unix::{SignalKind, signal};
+use tracing_subscriber::EnvFilter;
+
+use crate::session::EncryptedSession;
+use crate::source::SourceError;
+use crate::sync::{Limits, sync_once};
+use crate::telegram::Telegram;
+
+const USAGE: &str = "Использование:
+  collector login   войти в Telegram (один раз)
+  collector run     собирать посты";
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    dotenvy::dotenv().ok();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn,collector=info".into()),
+        )
+        .init();
+
+    match std::env::args().nth(1).as_deref() {
+        Some("login") => login().await,
+        Some("run") => run().await,
+        _ => bail!("{USAGE}"),
+    }
+}
+
+fn telegram() -> anyhow::Result<Telegram> {
+    let api_id = required_env("TG_API_ID")?
+        .trim()
+        .parse()
+        .context("TG_API_ID должен быть числом")?;
+    let path = optional_env("SESSION_PATH").unwrap_or_else(|| "telegram.session".into());
+    let session = EncryptedSession::open(path, &required_env("SESSION_KEY")?)?;
+    Ok(Telegram::connect(session, api_id))
+}
+
+async fn login() -> anyhow::Result<()> {
+    let api_hash = required_env("TG_API_HASH")?;
+    let id = telegram()?.login(api_hash.trim()).await?;
+    println!("Вход выполнен. Впишите в .env: OWNER_ID={id}");
+    Ok(())
+}
+
+async fn run() -> anyhow::Result<()> {
+    let minutes: u64 = optional_env("POLL_MINUTES")
+        .map_or(Ok(10), |v| v.trim().parse())
+        .context("POLL_MINUTES должен быть целым числом")?;
+    let interval = Duration::from_secs(minutes.max(1) * 60);
+    let pool = feed_core::connect(&required_env("DATABASE_URL")?).await?;
+    let telegram = telegram()?;
+    if !telegram.is_authorized().await? {
+        bail!("вход в Telegram не выполнен, запустите: collector login");
+    }
+
+    let limits = Limits {
+        first_time: 20,
+        per_pass: 100,
+        pause: Duration::from_secs(1),
+    };
+    let work = async {
+        loop {
+            let mut delay = interval;
+            match sync_once(&pool, &telegram, &limits).await {
+                Ok(r) => tracing::info!(
+                    "каналов: {}, новых постов: {}, с ошибкой: {}",
+                    r.channels,
+                    r.posts,
+                    r.failed
+                ),
+                Err(SourceError::Wait(wait)) => {
+                    tracing::warn!("Telegram просит подождать {} с", wait.as_secs());
+                    delay = delay.max(wait);
+                }
+                Err(e @ SourceError::LoggedOut) => return Err(e.into()),
+                Err(SourceError::Other(e)) => tracing::error!("обход не удался: {e:#}"),
+            }
+            tokio::time::sleep(delay).await;
+        }
+    };
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = work => result,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = terminate.recv() => Ok(()),
+    }
+}
