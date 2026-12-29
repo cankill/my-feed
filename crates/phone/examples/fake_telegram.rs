@@ -60,7 +60,14 @@ async fn handle(State(state): State<Shared>, request: Request) -> Response {
             .and_then(|n| n.parse::<usize>().ok());
         let state = state.lock().unwrap();
         match index.and_then(|i| state.files.get(i)) {
-            Some((_, bytes)) => bytes.clone().into_response(),
+            // Как у настоящего: сам файл приходит без разрешения CORS, страница его не прочтёт.
+            Some((_, bytes)) => {
+                let headers = [
+                    (header::CONTENT_TYPE, "application/octet-stream"),
+                    (header::CONTENT_DISPOSITION, "attachment"),
+                ];
+                return (headers, bytes.clone()).into_response();
+            }
             None => StatusCode::NOT_FOUND.into_response(),
         }
     } else {

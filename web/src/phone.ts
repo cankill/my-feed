@@ -21,6 +21,7 @@ const PAGE = 20
 /** Ждём паузы в свайпах, чтобы не менять файл на каждый. */
 const SEND_AFTER = 4_000
 const RETRY_AFTER = 30_000
+const DOWNLOAD_TIMEOUT = 60_000
 
 interface Config {
   token: string
@@ -104,9 +105,45 @@ async function download(message: Pinned, name: string): Promise<unknown> {
   const file = await call<{ file_path: string }>('getFile', {
     file_id: message.document!.file_id,
   })
-  const response = await fetch(`${TELEGRAM}/file/bot${config!.token}/${file.file_path}`)
-  if (!response.ok) throw new Error(`Файл не скачался: ${response.status}`)
-  return JSON.parse(await open(name, await response.arrayBuffer()))
+  const text = await runFile(`${TELEGRAM}/file/bot${config!.token}/${file.file_path}`)
+  return JSON.parse(await open(name, text))
+}
+
+/**
+ * Прочитать файл через fetch Telegram странице не даёт (нет заголовка CORS), но подключить
+ * его как скрипт можно. Поэтому файл — это вызов `feedFile("…base64…")`. Выполняем его
+ * в изолированной рамке: до ключа и решений на странице ему оттуда не добраться.
+ */
+function runFile(url: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const frame = document.createElement('iframe')
+    const finish = () => {
+      window.removeEventListener('message', receive)
+      clearTimeout(timeout)
+      frame.remove()
+    }
+    const receive = ({ source, data }: MessageEvent) => {
+      if (source !== frame.contentWindow) return
+      finish()
+      if (typeof data.text === 'string') resolve(data.text)
+      else if (data.failed) reject(new TypeError('Файл не скачался'))
+      else reject(new Error('Файл в старом виде: обновите программу на компьютере'))
+    }
+    const timeout = setTimeout(() => {
+      finish()
+      reject(new TypeError('Файл не скачался вовремя'))
+    }, DOWNLOAD_TIMEOUT)
+    window.addEventListener('message', receive)
+    frame.hidden = true
+    frame.setAttribute('sandbox', 'allow-scripts')
+    frame.srcdoc = `<script>
+      const answer = {}
+      function feedFile(text) { answer.text = text }
+    </script>
+    <script src="${encodeURI(url)}" onerror="answer.failed = true"></script>
+    <script>parent.postMessage(answer, '*')</script>`
+    document.body.append(frame)
+  })
 }
 
 async function upload(chat: number, name: string, old: Pinned | undefined, bytes: BlobPart) {
@@ -128,7 +165,7 @@ async function upload(chat: number, name: string, old: Pinned | undefined, bytes
   await call('pinChatMessage', { ...quiet, message_id: String(sent.message_id) })
 }
 
-// --- Шифрование: AES-256-GCM, первые 12 байт файла — nonce ---
+// --- Шифрование: AES-256-GCM, первые 12 байт — nonce ---
 
 const cryptoKey = () =>
   crypto.subtle.importKey(
@@ -145,9 +182,10 @@ const parameters = (name: string, iv: BufferSource) => ({
   additionalData: new TextEncoder().encode(name),
 })
 
-async function open(name: string, bytes: ArrayBuffer): Promise<string> {
-  const nonce = bytes.slice(0, 12)
+async function open(name: string, text: string): Promise<string> {
   try {
+    const bytes = Uint8Array.from(atob(text), (char) => char.charCodeAt(0))
+    const nonce = bytes.slice(0, 12)
     const key = await cryptoKey()
     return new TextDecoder().decode(
       await crypto.subtle.decrypt(parameters(name, nonce), key, bytes.slice(12)),
@@ -161,10 +199,10 @@ async function open(name: string, bytes: ArrayBuffer): Promise<string> {
 async function seal(name: string, text: string): Promise<Blob> {
   const nonce = crypto.getRandomValues(new Uint8Array(12))
   const plain = new TextEncoder().encode(text)
-  return new Blob([
-    nonce,
-    await crypto.subtle.encrypt(parameters(name, nonce), await cryptoKey(), plain),
-  ])
+  const sealed = await crypto.subtle.encrypt(parameters(name, nonce), await cryptoKey(), plain)
+  let bytes = ''
+  for (const byte of [...nonce, ...new Uint8Array(sealed)]) bytes += String.fromCharCode(byte)
+  return new Blob([`feedFile("${btoa(bytes)}")`])
 }
 
 // --- Обмен ---
