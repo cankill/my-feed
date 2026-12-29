@@ -100,13 +100,12 @@ pub async fn enrich_batch(pool: &PgPool) -> sqlx::Result<Report> {
         "INSERT INTO swipes (post_id, verdict, reason, auto)
          SELECT DISTINCT ON (p.story) p.id, 'trash', 'ad', true
          FROM posts p
-         WHERE p.id = ANY($1) AND p.ad_signs && $2
+         WHERE p.id = ANY($1) AND p.ad_signs <> '{}'
            AND NOT EXISTS (SELECT 1 FROM posts m LEFT JOIN swipes s ON s.post_id = m.id
                            WHERE m.story = p.story AND (m.returned OR s.post_id IS NOT NULL))
          ORDER BY p.story, p.posted_at, p.id",
     )
     .bind(&ids)
-    .bind(ads::MARKED.map(str::to_owned).to_vec())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -178,7 +177,8 @@ mod tests {
         const AD: &str =
             "Новая коллекция кроссовок уже в магазинах города, приходите. erid: 2VtzqwXyZab";
         let ad = add(&pool, 1, 1, AD).await;
-        add(&pool, 1, 2, "Только сегодня скидка до 40% на курс").await;
+        let maybe = add(&pool, 1, 2, "Только сегодня скидка до 40% на курс").await;
+        add(&pool, 1, 4, "Завтра в городе ожидается сильный снег").await;
         let liked = add(&pool, 1, 3, "Лучшая реклама\n\n#реклама").await;
         feed_core::posts::swipe(&pool, liked, feed_core::posts::Verdict::Like, None)
             .await
@@ -187,7 +187,7 @@ mod tests {
         assert_eq!(before.remaining, 0, "непроверенные посты ещё не показываем");
 
         enrich_batch(&pool).await.unwrap();
-        assert_eq!(in_trash(&pool).await, [(ad, true)]);
+        assert_eq!(in_trash(&pool).await, [(ad, true), (maybe, true)]);
         let feed = feed_core::posts::feed(&pool, None, 10).await.unwrap();
         assert_eq!((feed.posts.len(), feed.remaining), (1, 1));
 
@@ -197,16 +197,16 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let repeat = add(&pool, 2, 4, AD).await;
+        let repeat = add(&pool, 2, 5, AD).await;
         enrich_batch(&pool).await.unwrap();
         assert_eq!(story(&pool, repeat).await, ad);
-        assert_eq!(in_trash(&pool).await, []);
+        assert_eq!(in_trash(&pool).await, [(maybe, true)]);
 
         // Выбросил человек — это уже его решение.
         feed_core::posts::swipe(&pool, ad, feed_core::posts::Verdict::Trash, None)
             .await
             .unwrap();
-        assert_eq!(in_trash(&pool).await, [(ad, false)]);
+        assert_eq!(in_trash(&pool).await, [(ad, false), (maybe, true)]);
     }
 
     #[sqlx::test(migrator = "feed_core::MIGRATOR")]
