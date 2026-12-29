@@ -52,11 +52,24 @@ async fn login() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Боты пишут номер канала с приставкой -100, в базе он хранится без неё.
+fn channel_id(value: &str) -> anyhow::Result<i64> {
+    let value = value.trim();
+    value
+        .strip_prefix("-100")
+        .unwrap_or(value)
+        .parse()
+        .context("CHANNEL_ID должен быть числом")
+}
+
 async fn run() -> anyhow::Result<()> {
     let minutes: u64 = optional_env("POLL_MINUTES")
         .map_or(Ok(10), |v| v.trim().parse())
         .context("POLL_MINUTES должен быть целым числом")?;
     let interval = Duration::from_secs(minutes.max(1) * 60);
+    let service_channel = optional_env("CHANNEL_ID")
+        .map(|v| channel_id(&v))
+        .transpose()?;
     let pool = feed_core::connect(&required_env("DATABASE_URL")?).await?;
     let telegram = telegram()?;
     if !telegram.is_authorized().await? {
@@ -68,6 +81,7 @@ async fn run() -> anyhow::Result<()> {
         per_pass: 100,
         pause: Duration::from_secs(1),
         details_pause: Duration::from_millis(300),
+        service_channel,
     };
     let work = async {
         loop {

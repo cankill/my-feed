@@ -142,6 +142,7 @@ pub async fn feed(pool: &PgPool, after: Option<i64>, limit: i64) -> sqlx::Result
          WHERE NOT EXISTS (SELECT 1 FROM posts e
                            WHERE e.story = p.story
                              AND (e.posted_at, e.id) < (p.posted_at, p.id))
+           AND NOT c.hidden
            AND (p.enriched_at IS NOT NULL OR p.collected_at < now() - interval '2 minutes')
            AND NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
                            WHERE m.story = p.story)
@@ -155,8 +156,9 @@ pub async fn feed(pool: &PgPool, after: Option<i64>, limit: i64) -> sqlx::Result
     .fetch_all(pool)
     .await?;
     let remaining = sqlx::query_scalar(
-        "SELECT count(DISTINCT p.story) FROM posts p
-         WHERE (p.enriched_at IS NOT NULL OR p.collected_at < now() - interval '2 minutes')
+        "SELECT count(DISTINCT p.story) FROM posts p JOIN channels c ON c.id = p.channel_id
+         WHERE NOT c.hidden
+           AND (p.enriched_at IS NOT NULL OR p.collected_at < now() - interval '2 minutes')
            AND NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
                            WHERE m.story = p.story)",
     )

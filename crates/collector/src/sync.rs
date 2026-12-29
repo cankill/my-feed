@@ -16,6 +16,8 @@ pub struct Limits {
     pub pause: Duration,
     /// Пауза между постами, когда загружаем оформление и картинки.
     pub details_pause: Duration,
+    /// Через этот канал телефон получает ленту: его не читаем и не показываем.
+    pub service_channel: Option<i64>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -34,7 +36,16 @@ pub async fn sync_once(
     source: &impl Source,
     limits: &Limits,
 ) -> Result<Report, SourceError> {
-    let channels = source.channels().await?;
+    let mut channels = source.channels().await?;
+    if let Some(id) = limits.service_channel {
+        channels.retain(|c| c.id != id);
+        // Канал могли успеть собрать до того, как он стал служебным.
+        sqlx::query("UPDATE channels SET hidden = true WHERE id = $1 AND NOT hidden")
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(db)?;
+    }
     let mut report = Report {
         channels: channels.len(),
         ..Report::default()
@@ -233,7 +244,32 @@ mod tests {
         per_pass: 3,
         pause: Duration::ZERO,
         details_pause: Duration::ZERO,
+        service_channel: None,
     };
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn service_channel_is_neither_read_nor_shown(pool: PgPool) {
+        let source = Fake::default().channel(1, [post(1)]).channel(2, [post(1)]);
+        sync_once(&pool, &source, &LIMITS).await.unwrap();
+        sqlx::query("UPDATE posts SET enriched_at = now()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let shown = || feed_core::posts::feed(&pool, None, 10);
+        assert_eq!(shown().await.unwrap().remaining, 2);
+
+        source.reads.lock().unwrap().clear();
+        let source = source.channel(2, [post(2)]);
+        let limits = Limits {
+            service_channel: Some(2),
+            ..LIMITS
+        };
+        let report = sync_once(&pool, &source, &limits).await.unwrap();
+        assert_eq!((report.channels, report.posts), (1, 0));
+        assert!(source.reads.lock().unwrap().is_empty());
+        let feed = shown().await.unwrap();
+        assert_eq!((feed.posts.len(), feed.remaining), (1, 1));
+    }
 
     #[derive(Default)]
     struct Fake {
