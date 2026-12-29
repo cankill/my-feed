@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Channel {
@@ -47,6 +48,60 @@ pub struct Post {
     pub media: Option<MediaKind>,
 }
 
+/// Размеченный кусок текста. Отступы — в единицах UTF-16, как в Telegram и в JavaScript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Entity {
+    pub kind: &'static str,
+    pub offset: i32,
+    pub length: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Preview {
+    pub url: String,
+    pub site: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Button {
+    pub text: String,
+    pub url: String,
+}
+
+/// Как автор оформил пост.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Layout {
+    pub entities: Vec<Entity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Preview>,
+    /// Кнопки под постом, по рядам.
+    pub buttons: Vec<Vec<Button>>,
+    /// Текст над картинками, а не под ними.
+    pub text_first: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picture {
+    pub width: i32,
+    pub height: i32,
+    /// Это обложка видео.
+    pub video: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// Свежая версия поста: автор мог его исправить.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Details {
+    pub text: String,
+    pub links: Vec<String>,
+    pub layout: Layout,
+    pub pictures: Vec<Picture>,
+}
+
 #[derive(Debug, Default)]
 pub struct Batch {
     pub posts: Vec<Post>,
@@ -74,4 +129,12 @@ pub trait Source {
         after: Option<i32>,
         limit: usize,
     ) -> impl Future<Output = Result<Batch, SourceError>> + Send;
+
+    /// Оформление и картинки поста. `None` — пост удалён.
+    fn details(
+        &self,
+        channel_id: i64,
+        message_id: i32,
+        grouped_id: Option<i64>,
+    ) -> impl Future<Output = Result<Option<Details>, SourceError>> + Send;
 }

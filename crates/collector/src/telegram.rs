@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use chrono::DateTime;
-use grammers_client::media::Media;
+use grammers_client::media::{Media, Photo, PhotoSize};
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::{Client, SignInError, tl};
@@ -15,7 +15,10 @@ use grammers_mtsender::{InvocationError, SenderPool};
 use grammers_session::types::PeerRef;
 
 use crate::session::EncryptedSession;
-use crate::source::{Batch, Channel, MediaKind, Post, Source, SourceError};
+use crate::source::{
+    Batch, Button, Channel, Details, Entity, Layout, MediaKind, Picture, Post, Preview, Source,
+    SourceError,
+};
 
 pub struct Telegram {
     client: Client,
@@ -106,9 +109,7 @@ impl Source for Telegram {
         after: Option<i32>,
         limit: usize,
     ) -> Result<Batch, SourceError> {
-        let peer = self.refs.lock().unwrap().get(&channel_id).copied();
-        let peer = peer.ok_or_else(|| anyhow!("канал {channel_id} не найден среди подписок"))?;
-
+        let peer = self.peer(channel_id)?;
         let mut messages = self.client.iter_messages(peer).limit(limit);
         if let Some(after) = after {
             messages = messages.offset_id(after).reverse(true);
@@ -122,6 +123,220 @@ impl Source for Telegram {
         batch.posts.sort_by_key(|p| p.message_id);
         Ok(batch)
     }
+
+    async fn details(
+        &self,
+        channel_id: i64,
+        message_id: i32,
+        grouped_id: Option<i64>,
+    ) -> Result<Option<Details>, SourceError> {
+        // Части альбома идут подряд, их не больше десяти, а какая из них у нас — неизвестно.
+        let ids: Vec<i32> = match grouped_id {
+            Some(_) => ((message_id - 9).max(1)..=message_id + 9).collect(),
+            None => vec![message_id],
+        };
+        let peer = self.peer(channel_id)?;
+        let messages = self.client.get_messages_by_id(peer, &ids).await;
+        let parts: Vec<Message> = messages
+            .map_err(convert)?
+            .into_iter()
+            .flatten()
+            .filter(|m| matches!(m.raw, tl::enums::Message::Message(_)))
+            .filter(|m| m.grouped_id() == grouped_id)
+            .collect();
+        // Подпись альбома может стоять под любой его частью.
+        let with_text = parts.iter().find(|m| !m.text().trim().is_empty());
+        let Some(main) = with_text.or(parts.first()) else {
+            return Ok(None);
+        };
+
+        let (text, entities) = trimmed(main.text(), entities(main));
+        let mut details = Details {
+            text,
+            links: parts.iter().flat_map(hidden_links).collect(),
+            layout: Layout {
+                entities,
+                preview: None,
+                buttons: buttons(main),
+                text_first: matches!(&main.raw,
+                    tl::enums::Message::Message(m) if m.invert_media),
+            },
+            pictures: Vec::new(),
+        };
+        for part in &parts {
+            let Some(media) = part.media() else { continue };
+            if let Some(preview) = preview(&media) {
+                details.layout.preview = Some(preview);
+            }
+            if let Some((sizes, video)) = picture_sizes(&media)
+                && let Some(size) = best_size(sizes)
+            {
+                details.pictures.extend(self.picture(size, video).await?);
+            }
+        }
+        Ok(Some(details))
+    }
+}
+
+impl Telegram {
+    fn peer(&self, channel_id: i64) -> anyhow::Result<PeerRef> {
+        let peer = self.refs.lock().unwrap().get(&channel_id).copied();
+        peer.ok_or_else(|| anyhow!("канал {channel_id} не найден среди подписок"))
+    }
+
+    /// `None`, если Telegram отказался отдать именно эту картинку: пост покажем без неё.
+    async fn picture(
+        &self,
+        (size, width, height): (PhotoSize, i32, i32),
+        video: bool,
+    ) -> Result<Option<Picture>, SourceError> {
+        let mut bytes = Vec::new();
+        let mut download = self.client.iter_download(&size);
+        loop {
+            match download.next().await.map_err(convert_download) {
+                Ok(Some(chunk)) => bytes.extend(chunk),
+                Ok(None) => break,
+                Err(Some(error)) => return Err(error),
+                Err(None) => return Ok(None),
+            }
+        }
+        Ok((!bytes.is_empty()).then_some(Picture {
+            width,
+            height,
+            video,
+            bytes,
+        }))
+    }
+}
+
+/// `None` — отказ, который повтором не исправить.
+fn convert_download(error: InvocationError) -> Option<SourceError> {
+    match error {
+        InvocationError::Rpc(rpc) if ![401, 420].contains(&rpc.code) && rpc.code < 500 => {
+            tracing::warn!("картинка пропущена: {}", rpc.name);
+            None
+        }
+        other => Some(convert(other)),
+    }
+}
+
+/// Сторона, при которой картинка хорошо выглядит на телефоне и ещё мало весит.
+const GOOD_SIDE: i32 = 700;
+
+fn best_size(sizes: Vec<PhotoSize>) -> Option<(PhotoSize, i32, i32)> {
+    let sizes: Vec<_> = sizes
+        .into_iter()
+        .filter_map(|size| {
+            let (width, height) = match &size {
+                PhotoSize::Size(s) => (s.width, s.height),
+                PhotoSize::Cached(s) => (s.width, s.height),
+                PhotoSize::Progressive(s) => (s.width, s.height),
+                _ => return None,
+            };
+            (width > 0 && height > 0).then_some((size, width, height))
+        })
+        .collect();
+    let side = |s: &(PhotoSize, i32, i32)| s.1.max(s.2);
+    let good = sizes
+        .iter()
+        .filter(|s| side(s) >= GOOD_SIDE)
+        .min_by_key(|s| side(s));
+    good.or(sizes.iter().max_by_key(|s| side(s))).cloned()
+}
+
+/// Размеры картинки, которой показываем вложение, и признак видео.
+fn picture_sizes(media: &Media) -> Option<(Vec<PhotoSize>, bool)> {
+    match media {
+        Media::Photo(photo) => Some((photo.thumbs(), false)),
+        Media::Document(doc) => {
+            let mime = doc.mime_type().unwrap_or_default();
+            if let Some(cover) = &doc.raw.video_cover {
+                return Some((Photo::from_raw(cover.clone()).thumbs(), true));
+            }
+            let video = mime.starts_with("video/");
+            (video || mime.starts_with("image/")).then(|| (doc.thumbs(), video))
+        }
+        Media::WebPage(web) => match &web.raw.webpage {
+            tl::enums::WebPage::Page(page) => {
+                let video = page.r#type.as_deref() == Some("video");
+                let photo = Photo::from_raw(page.photo.clone()?);
+                Some((photo.thumbs(), video))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn preview(media: &Media) -> Option<Preview> {
+    let Media::WebPage(web) = media else {
+        return None;
+    };
+    let tl::enums::WebPage::Page(page) = &web.raw.webpage else {
+        return None;
+    };
+    Some(Preview {
+        url: page.url.clone(),
+        site: page.site_name.clone(),
+        title: page.title.clone(),
+        description: page.description.clone(),
+    })
+}
+
+fn entities(message: &Message) -> Vec<Entity> {
+    use tl::enums::MessageEntity as E;
+    let all = message.fmt_entities().into_iter().flatten();
+    all.filter_map(|entity| {
+        let mut url = None;
+        let (kind, offset, length) = match entity {
+            E::Bold(e) => ("bold", e.offset, e.length),
+            E::Italic(e) => ("italic", e.offset, e.length),
+            E::Underline(e) => ("underline", e.offset, e.length),
+            E::Strike(e) => ("strike", e.offset, e.length),
+            E::Code(e) => ("code", e.offset, e.length),
+            E::Pre(e) => ("pre", e.offset, e.length),
+            E::Spoiler(e) => ("spoiler", e.offset, e.length),
+            E::Blockquote(e) if e.collapsed => ("long_quote", e.offset, e.length),
+            E::Blockquote(e) => ("quote", e.offset, e.length),
+            E::Url(e) => ("url", e.offset, e.length),
+            E::Email(e) => ("email", e.offset, e.length),
+            E::Phone(e) => ("phone", e.offset, e.length),
+            E::Mention(e) => ("mention", e.offset, e.length),
+            E::TextUrl(e) => {
+                url = Some(e.url.clone());
+                ("link", e.offset, e.length)
+            }
+            _ => return None,
+        };
+        Some(Entity {
+            kind,
+            offset,
+            length,
+            url,
+        })
+    })
+    .collect()
+}
+
+/// Убирает пробелы по краям текста и сдвигает разметку вслед за ним.
+fn trimmed(text: &str, entities: Vec<Entity>) -> (String, Vec<Entity>) {
+    let units = |s: &str| i32::try_from(s.encode_utf16().count()).unwrap_or(i32::MAX);
+    let cut = units(&text[..text.len() - text.trim_start().len()]);
+    let text = text.trim();
+    let end = units(text);
+    let entities = entities
+        .into_iter()
+        .filter_map(|e| {
+            let from = (e.offset - cut).clamp(0, end);
+            let to = (e.offset + e.length - cut).clamp(0, end);
+            (to > from).then_some(Entity {
+                offset: from,
+                length: to - from,
+                ..e
+            })
+        })
+        .collect();
+    (text.to_owned(), entities)
 }
 
 /// `None` для служебных сообщений («канал переименован») и пустых постов.
@@ -130,7 +345,11 @@ fn to_post(message: &Message) -> Option<Post> {
         return None;
     }
     let text = message.text().trim().to_owned();
-    let media = message.media().and_then(|m| media_kind(&m));
+    let mut media = message.media().and_then(|m| media_kind(&m));
+    // Новый вид постов, текст которых хранится отдельно: показываем хотя бы ссылку на них.
+    if text.is_empty() && message.rich_message().is_some() {
+        media = media.or(Some(MediaKind::Other));
+    }
     if text.is_empty() && media.is_none() {
         return None;
     }
@@ -153,20 +372,33 @@ fn hidden_links(message: &Message) -> Vec<String> {
             tl::enums::MessageEntity::TextUrl(link) => Some(link.url.clone()),
             _ => None,
         });
+    let in_buttons = buttons(message).into_iter().flatten().map(|b| b.url);
+    in_text.chain(in_buttons).collect()
+}
+
+/// Кнопки со ссылками под постом, по рядам. Остальные кнопки работают только в Telegram.
+fn buttons(message: &Message) -> Vec<Vec<Button>> {
     let rows = match message.reply_markup() {
         Some(tl::enums::ReplyMarkup::ReplyInlineMarkup(markup)) => markup.rows,
         _ => Vec::new(),
     };
-    let in_buttons = rows
-        .into_iter()
-        .flat_map(|tl::enums::KeyboardInlineButtonRow::Row(row)| row.buttons)
-        .filter_map(
-            |tl::enums::KeyboardInlineButton::Button(button)| match button.r#type {
-                tl::enums::InlineButtonType::Url(link) => Some(link.url),
-                _ => None,
-            },
-        );
-    in_text.chain(in_buttons).collect()
+    rows.into_iter()
+        .map(|tl::enums::KeyboardInlineButtonRow::Row(row)| {
+            row.buttons
+                .into_iter()
+                .filter_map(
+                    |tl::enums::KeyboardInlineButton::Button(button)| match button.r#type {
+                        tl::enums::InlineButtonType::Url(link) => Some(Button {
+                            text: button.text,
+                            url: link.url,
+                        }),
+                        _ => None,
+                    },
+                )
+                .collect::<Vec<_>>()
+        })
+        .filter(|row| !row.is_empty())
+        .collect()
 }
 
 fn media_kind(media: &Media) -> Option<MediaKind> {
@@ -191,5 +423,24 @@ fn convert(error: InvocationError) -> SourceError {
         }
         InvocationError::Rpc(rpc) if rpc.code == 401 => SourceError::LoggedOut,
         _ => SourceError::Other(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markup_moves_with_the_trimmed_text() {
+        let bold = |offset, length| Entity {
+            kind: "bold",
+            offset,
+            length,
+            url: None,
+        };
+        // Эмодзи занимает две единицы UTF-16, перенос строки в начале — одну.
+        let (text, entities) = trimmed("\n🔥 Жар \n\n", vec![bold(0, 3), bold(4, 9), bold(9, 1)]);
+        assert_eq!(text, "🔥 Жар");
+        assert_eq!(entities, [bold(0, 2), bold(3, 3)]);
     }
 }

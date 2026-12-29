@@ -1,6 +1,7 @@
 /**
  * Лента без сервера. Компьютер закрепляет в закрытом канале файл feed.bin, а телефон —
- * файл swipes.bin в чате с ботом. Оба зашифрованы, ключ есть только у компьютера и телефона.
+ * файл swipes.bin в чате с ботом. Картинки лежат в канале пачками, в файлах pictures.bin.
+ * Всё зашифровано, ключ есть только у компьютера и телефона.
  *
  * Решения сразу сохраняются на телефоне и живут там, пока компьютер не подтвердит,
  * что записал их в базу. Поэтому разбирать ленту можно и без связи.
@@ -8,7 +9,6 @@
 import {
   type Backend,
   type FeedPage,
-  type Listed,
   type Post,
   type Reason,
   type Verdict,
@@ -18,6 +18,7 @@ import {
 const TELEGRAM = import.meta.env.VITE_TELEGRAM_API ?? 'https://api.telegram.org'
 const FEED = 'feed.bin'
 const SWIPES = 'swipes.bin'
+const PICTURES = 'pictures.bin'
 const PAGE = 20
 /** Ждём паузы в свайпах, чтобы не менять файл на каждый. */
 const SEND_AFTER = 4_000
@@ -31,11 +32,18 @@ interface Config {
   owner: number
 }
 
+interface Pack {
+  file_id: string
+  pictures: number[]
+}
+
 interface Snapshot {
   posts: Post[]
   remaining: number
   like: Post[]
   trash: Post[]
+  read: Post[]
+  packs: Pack[]
   applied: string[]
 }
 
@@ -64,8 +72,22 @@ function write(name: string, value: unknown) {
   localStorage.setItem(`phone-${name}`, JSON.stringify(value))
 }
 
+/** Дополняет ленту, которую выложила прежняя версия программы на компьютере. */
+function complete(old: Snapshot | undefined): Snapshot | undefined {
+  if (!old) return undefined
+  const posts = (list: Post[] = []) => list.map((p) => ({ ...p, layout: p.layout ?? {}, pictures: p.pictures ?? [] }))
+  return {
+    ...old,
+    posts: posts(old.posts),
+    like: posts(old.like),
+    trash: posts(old.trash),
+    read: posts(old.read),
+    packs: old.packs ?? [],
+  }
+}
+
 let config = read<Config>('config')
-let snapshot = read<Snapshot>('snapshot')
+let snapshot = complete(read<Snapshot>('snapshot'))
 let version = read<string>('version')
 let actions = read<Action[]>('actions') ?? []
 let unsent = new Set(read<string[]>('unsent') ?? [])
@@ -102,12 +124,15 @@ async function pinned(chat: number, name: string): Promise<Pinned | undefined> {
   return info.pinned_message?.document?.file_name === name ? info.pinned_message : undefined
 }
 
-async function download(message: Pinned, name: string): Promise<unknown> {
-  const file = await call<{ file_path: string }>('getFile', {
-    file_id: message.document!.file_id,
-  })
+async function download(file_id: string, name: string): Promise<ArrayBuffer> {
+  const file = await call<{ file_path: string }>('getFile', { file_id })
   const text = await runFile(`${TELEGRAM}/file/bot${config!.token}/${file.file_path}`)
-  return JSON.parse(await open(name, text))
+  return open(name, text)
+}
+
+async function downloadJson(message: Pinned, name: string): Promise<unknown> {
+  const bytes = await download(message.document!.file_id, name)
+  return JSON.parse(new TextDecoder().decode(bytes))
 }
 
 /**
@@ -183,14 +208,12 @@ const parameters = (name: string, iv: BufferSource) => ({
   additionalData: new TextEncoder().encode(name),
 })
 
-async function open(name: string, text: string): Promise<string> {
+async function open(name: string, text: string): Promise<ArrayBuffer> {
   try {
     const bytes = Uint8Array.from(atob(text), (char) => char.charCodeAt(0))
     const nonce = bytes.slice(0, 12)
     const key = await cryptoKey()
-    return new TextDecoder().decode(
-      await crypto.subtle.decrypt(parameters(name, nonce), key, bytes.slice(12)),
-    )
+    return await crypto.subtle.decrypt(parameters(name, nonce), key, bytes.slice(12))
   } catch {
     // Ключ на компьютере сменили: старый код подключения больше не годится.
     throw new Unauthorized()
@@ -213,7 +236,7 @@ async function refresh() {
   const message = await pinned(config.channel, FEED)
   if (!message) throw new Error('Компьютер ещё не выложил ленту')
   if (message.document!.file_unique_id === version && snapshot) return
-  snapshot = (await download(message, FEED)) as Snapshot
+  snapshot = complete((await downloadJson(message, FEED)) as Snapshot)!
   version = message.document!.file_unique_id
   write('snapshot', snapshot)
   write('version', version)
@@ -233,7 +256,7 @@ function sendLater(delay: number) {
 
 async function othersActions(file: Pinned): Promise<Action[]> {
   try {
-    return (await download(file, SWIPES)) as Action[]
+    return (await downloadJson(file, SWIPES)) as Action[]
   } catch (error) {
     // Файл остался от прежнего ключа, компьютер его тоже не прочтёт.
     if (error instanceof Unauthorized) return []
@@ -275,11 +298,42 @@ function decide(id: number, verdict: Verdict | null, reason?: Reason) {
   sendLater(SEND_AFTER)
 }
 
+// --- Картинки ---
+
+const opened = new Map<string, Promise<Map<number, string>>>()
+
+/** Файл: длина заголовка (4 байта), заголовок `[[id, размер], …]`, картинки подряд. */
+async function openPack(file_id: string): Promise<Map<number, string>> {
+  const file = await download(file_id, PICTURES)
+  const size = new DataView(file).getUint32(0, true)
+  let start = 4 + size
+  const header: [number, number][] = JSON.parse(new TextDecoder().decode(file.slice(4, start)))
+  return new Map(
+    header.map(([id, length]) => {
+      const blob = new Blob([file.slice(start, (start += length))], { type: 'image/jpeg' })
+      return [id, URL.createObjectURL(blob)]
+    }),
+  )
+}
+
+async function picture(id: number): Promise<string | undefined> {
+  const file_id = snapshot?.packs.find((p) => p.pictures.includes(id))?.file_id
+  if (!file_id) return undefined
+  let pack = opened.get(file_id)
+  if (!pack) {
+    pack = openPack(file_id)
+    pack.catch(() => opened.delete(file_id))
+    opened.set(file_id, pack)
+  }
+  return (await pack).get(id)
+}
+
 // --- Лента с учётом решений, о которых компьютер ещё не знает ---
 
 function view() {
-  const { posts, like, trash, remaining } = snapshot!
-  const known = [...posts, ...like, ...trash]
+  const { posts, like, trash, read, remaining } = snapshot!
+  const done = [...like, ...trash, ...read]
+  const known = [...posts, ...done]
   const storyOf = new Map(known.map((p) => [p.id, p.story]))
   const latest = new Map<number, Action>()
   for (const action of actions) {
@@ -287,18 +341,18 @@ function view() {
     if (story !== undefined) latest.set(story, action)
   }
 
-  const reopened = [...like, ...trash].filter((p) => latest.get(p.story)?.verdict === null)
+  const reopened = done.filter((p) => latest.get(p.story)?.verdict === null)
   const stories = new Map([...reopened, ...posts].map((p) => [p.story, p]))
   const open = [...stories.values()]
     .filter((p) => !latest.get(p.story)?.verdict)
     .sort((a, b) => Date.parse(b.posted_at) - Date.parse(a.posted_at) || b.id - a.id)
 
-  const swiped = (verdict: Listed) => {
+  const swiped = (verdict: Verdict) => {
     const fresh = [...latest.values()]
       .filter((a) => a.verdict === verdict)
       .sort((a, b) => b.at - a.at)
       .map((a) => ({ ...known.find((p) => p.id === a.id)!, reason: a.reason ?? null }))
-    const old = { like, trash }[verdict].filter((p) => !latest.has(p.story))
+    const old = { like, trash, read }[verdict].filter((p) => !latest.has(p.story))
     return [...fresh, ...old]
   }
   return { open, remaining: remaining + open.length - posts.length, swiped }
@@ -324,9 +378,8 @@ async function loadFeed(after?: number): Promise<FeedPage> {
   await refreshOrKeep()
   const { open, remaining } = view()
   // Пост, на котором остановились, уже разобран, поэтому ищем место по дате, а не по номеру.
-  const last = [...snapshot!.posts, ...snapshot!.like, ...snapshot!.trash].find(
-    (p) => p.id === after,
-  )
+  const { posts, like, trash, read } = snapshot!
+  const last = [...posts, ...like, ...trash, ...read].find((p) => p.id === after)
   const rest = last
     ? open.filter((p) => {
         const gap = Date.parse(p.posted_at) - Date.parse(last.posted_at)
@@ -364,6 +417,7 @@ export const phone: Backend = {
   },
   swipe: async (id, verdict, reason) => decide(id, verdict, reason),
   undoSwipe: async (id) => decide(id, null),
+  picture,
   onUnsent(listener) {
     listeners.add(listener)
     listener(unsent.size)

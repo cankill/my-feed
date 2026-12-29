@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use feed_core::posts::{self, Feed, Post, Reason, Verdict};
 use serde::Deserialize;
@@ -70,4 +70,14 @@ pub async fn swipe(
 pub async fn undo(State(pool): State<PgPool>, Path(id): Path<i64>) -> Result<StatusCode, ApiError> {
     posts::undo(&pool, id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn picture(
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+) -> Result<Response, ApiError> {
+    Ok(match posts::picture(&pool, id).await? {
+        Some(bytes) => ([(header::CONTENT_TYPE, "image/jpeg")], bytes).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    })
 }

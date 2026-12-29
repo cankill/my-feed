@@ -1,6 +1,7 @@
-import type { MouseEvent } from 'react'
 import type { AdSign, Media, Post } from './api'
-import { openLink } from './telegram'
+import { Link } from './Link'
+import { Pictures } from './Pictures'
+import { RichText } from './RichText'
 
 const mediaNames: Record<Media, string> = {
   photo: 'Фото',
@@ -39,35 +40,11 @@ const dateFormat = new Intl.DateTimeFormat('ru', {
   minute: '2-digit',
 })
 
-function follow(event: MouseEvent<HTMLAnchorElement>) {
-  event.preventDefault()
-  openLink(event.currentTarget.href)
-}
-
-function Link({ url, children }: { url: string; children: string }) {
-  return (
-    <a href={url} onClick={follow} draggable={false}>
-      {children}
-    </a>
-  )
-}
-
-/** Адреса в тексте становятся ссылками, знаки препинания в конце к ним не относятся. */
-function withLinks(text: string) {
-  return text
-    .split(/(https?:\/\/[^\s<>«»]*[^\s<>«».,:;!?)\]'"])/)
-    .map((part, i) =>
-      i % 2 ? (
-        <Link key={i} url={part}>
-          {part}
-        </Link>
-      ) : (
-        part
-      ),
-    )
-}
-
 export function PostView({ post }: { post: Post }) {
+  const { text_first, entities, preview, buttons } = post.layout
+  // В посте со ссылкой единственная картинка — это её превью.
+  const pictures = preview ? [] : post.pictures
+  const text = post.text && <RichText text={post.text} entities={entities} />
   return (
     <>
       <header className="post-head">
@@ -75,14 +52,35 @@ export function PostView({ post }: { post: Post }) {
         <time dateTime={post.posted_at}>{dateFormat.format(new Date(post.posted_at))}</time>
       </header>
       <AdLabel signs={post.ad_signs} />
-      {post.media && (
+      {text_first && text}
+      {pictures.length > 0 && <Pictures pictures={pictures} url={post.url} />}
+      {post.media && pictures.length === 0 && (
         <p className="media">
           {mediaNames[post.media]}
           {post.media_count > 1 && ` × ${post.media_count}`}
         </p>
       )}
-      {post.text && <p className="text">{withLinks(post.text)}</p>}
-      <Link url={post.url}>Открыть в Telegram</Link>
+      {!text_first && text}
+      {preview && (
+        <aside className="preview">
+          {preview.site && <Link url={preview.url}>{preview.site}</Link>}
+          {preview.title && <strong>{preview.title}</strong>}
+          {preview.description && <p>{preview.description}</p>}
+          {post.pictures.length > 0 && <Pictures pictures={post.pictures} url={preview.url} />}
+        </aside>
+      )}
+      {buttons?.map((row, i) => (
+        <div key={i} className="links">
+          {row.map((button, j) => (
+            <Link key={j} url={button.url}>
+              {button.text}
+            </Link>
+          ))}
+        </div>
+      ))}
+      <p className="source">
+        <Link url={post.url}>Открыть в Telegram</Link>
+      </p>
       {post.copies.length > 0 && (
         <div className="copies">
           <p>Об этом же:</p>

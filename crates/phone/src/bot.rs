@@ -146,11 +146,15 @@ impl Bot {
     }
 
     pub async fn download(&self, file: &Pinned) -> Result<Vec<u8>, BotError> {
+        self.download_by_id(&file.file_id).await
+    }
+
+    pub async fn download_by_id(&self, file_id: &str) -> Result<Vec<u8>, BotError> {
         #[derive(Deserialize)]
         struct File {
             file_path: String,
         }
-        let form = Form::new().text("file_id", file.file_id.clone());
+        let form = Form::new().text("file_id", file_id.to_owned());
         let path = self.call::<File>("getFile", form).await?.file_path;
         let url = format!("{}/file/bot{}/{path}", self.base, self.token);
         let response = self.http.get(url).send().await?.error_for_status()?;
@@ -159,27 +163,65 @@ impl Bot {
 
     /// Заменяет файл в закреплённом сообщении. Если его нет, создаёт и закрепляет новое.
     pub async fn put(&self, chat: i64, name: &str, bytes: Vec<u8>) -> Result<(), BotError> {
-        let file = |field: &'static str| {
-            Form::new()
-                .text("chat_id", chat.to_string())
-                .part(field, Part::bytes(bytes.clone()).file_name(name.to_owned()))
-        };
-        if let Some(pinned) = self.pinned(chat, name).await? {
-            let form = file("file")
-                .text("message_id", pinned.message_id.to_string())
-                .text("media", r#"{"type":"document","media":"attach://file"}"#);
-            match self.call::<Value>("editMessageMedia", form).await {
-                // Сообщение удалили или его больше нельзя менять: заводим новое.
-                Err(BotError::Refused { code: 400, .. }) => {}
-                other => return other.map(drop),
-            }
+        if let Some(old) = self.pinned(chat, name).await?
+            && self
+                .replace(chat, old.message_id, name, bytes.clone())
+                .await?
+                .is_some()
+        {
+            return Ok(());
         }
-        let form = file("document").text("disable_notification", "true");
-        let message: Message = self.call("sendDocument", form).await?;
+        let sent = self.send(chat, name, bytes).await?;
         let form = Form::new()
             .text("chat_id", chat.to_string())
-            .text("message_id", message.message_id.to_string())
+            .text("message_id", sent.message_id.to_string())
             .text("disable_notification", "true");
         self.call::<Value>("pinChatMessage", form).await.map(drop)
+    }
+
+    /// Новое сообщение с файлом.
+    pub async fn send(&self, chat: i64, name: &str, bytes: Vec<u8>) -> Result<Sent, BotError> {
+        let form = Form::new()
+            .text("chat_id", chat.to_string())
+            .text("disable_notification", "true")
+            .part("document", Part::bytes(bytes).file_name(name.to_owned()));
+        self.call::<Message>("sendDocument", form)
+            .await
+            .map(Sent::from)
+    }
+
+    /// Меняет файл в своём сообщении. `None`, если его удалили или больше нельзя менять.
+    pub async fn replace(
+        &self,
+        chat: i64,
+        message_id: i64,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Option<Sent>, BotError> {
+        let form = Form::new()
+            .text("chat_id", chat.to_string())
+            .text("message_id", message_id.to_string())
+            .text("media", r#"{"type":"document","media":"attach://file"}"#)
+            .part("file", Part::bytes(bytes).file_name(name.to_owned()));
+        match self.call::<Message>("editMessageMedia", form).await {
+            Ok(message) => Ok(Some(message.into())),
+            Err(BotError::Refused { code: 400, .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Файл, который бот выложил.
+pub struct Sent {
+    pub message_id: i64,
+    pub file_id: String,
+}
+
+impl From<Message> for Sent {
+    fn from(message: Message) -> Self {
+        Self {
+            message_id: message.message_id,
+            file_id: message.document.map(|d| d.file_id).unwrap_or_default(),
+        }
     }
 }

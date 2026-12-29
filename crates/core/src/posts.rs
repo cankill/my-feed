@@ -19,6 +19,8 @@ struct Row {
     reason: Option<String>,
     ad_signs: Vec<String>,
     story: i64,
+    layout: serde_json::Value,
+    pictures: Jsonb<Vec<Picture>>,
     copies: Jsonb<Vec<CopyRow>>,
 }
 
@@ -28,6 +30,15 @@ struct CopyRow {
     title: String,
     username: Option<String>,
     message_id: i32,
+}
+
+/// Фото или обложка видео. Сама картинка загружается отдельно.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Picture {
+    pub id: i64,
+    width: i32,
+    height: i32,
+    video: bool,
 }
 
 /// Та же новость в другом канале.
@@ -50,6 +61,9 @@ pub struct Post {
     ad_signs: Vec<String>,
     /// Общий номер у всех постов об одной новости.
     story: i64,
+    /// Оформление автора в том виде, в каком его сохранил сборщик.
+    layout: serde_json::Value,
+    pub pictures: Vec<Picture>,
     copies: Vec<Copy>,
 }
 
@@ -66,6 +80,8 @@ impl From<Row> for Post {
             reason: row.reason,
             ad_signs: row.ad_signs,
             story: row.story,
+            layout: row.layout,
+            pictures: row.pictures.0,
             copies: row
                 .copies
                 .0
@@ -95,9 +111,14 @@ macro_rules! select_post {
     ($reason:literal, $rest:literal) => {
         concat!(
             "SELECT p.id, p.channel_id, c.title, c.username, p.message_id, p.posted_at, p.text,
-                    p.media, p.media_count, p.ad_signs, p.story, ",
+                    p.media, p.media_count, p.ad_signs, p.story, p.layout, ",
             $reason,
             " AS reason,
+                    (SELECT COALESCE(json_agg(json_build_object(
+                                'id', i.id, 'width', i.width,
+                                'height', i.height, 'video', i.video)
+                                ORDER BY i.position), '[]')
+                     FROM pictures i WHERE i.post_id = p.id) AS pictures,
                     (SELECT COALESCE(json_agg(json_build_object(
                                 'channel_id', o.channel_id, 'title', oc.title,
                                 'username', oc.username, 'message_id', o.message_id)
@@ -242,4 +263,11 @@ pub async fn swiped(
     .fetch_all(pool)
     .await?;
     Ok(to_posts(rows))
+}
+
+pub async fn picture(pool: &PgPool, id: i64) -> sqlx::Result<Option<Vec<u8>>> {
+    sqlx::query_scalar("SELECT bytes FROM pictures WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
 }

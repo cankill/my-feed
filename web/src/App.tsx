@@ -4,7 +4,7 @@ import { backend } from './backend'
 import { Feed } from './Feed'
 import { Swiped } from './Swiped'
 
-const tabs = { feed: 'Лента', like: 'Любимое', trash: 'Мусорка' } as const
+const tabs = { feed: 'Лента', like: 'Любимое', read: 'Прочитано', trash: 'Мусорка' } as const
 type Tab = keyof typeof tabs
 
 function Locked({ onKey }: { onKey(): void }) {
@@ -64,9 +64,8 @@ export function App() {
           {error}. Нажмите, чтобы скрыть
         </button>
       )}
-      {unsent > 0 && <p className="count">Ждут отправки: {unsent}</p>}
       {tab === 'feed' ? (
-        <Feed onError={onError} />
+        <Feed unsent={unsent} onError={onError} />
       ) : (
         <Swiped key={tab} verdict={tab} onError={onError} />
       )}

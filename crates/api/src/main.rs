@@ -21,6 +21,7 @@ fn app(pool: PgPool, auth: Auth, web_dir: &Path) -> Router {
     let api = Router::new()
         .route("/feed", get(posts::feed))
         .route("/swiped/{verdict}", get(posts::swiped))
+        .route("/pictures/{id}", get(posts::picture))
         .route("/posts/{id}/swipe", put(posts::swipe).delete(posts::undo))
         .layer(middleware::from_fn_with_state(
             Arc::new(auth),

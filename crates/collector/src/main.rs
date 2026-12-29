@@ -67,15 +67,17 @@ async fn run() -> anyhow::Result<()> {
         first_time: 20,
         per_pass: 100,
         pause: Duration::from_secs(1),
+        details_pause: Duration::from_millis(300),
     };
     let work = async {
         loop {
             let mut delay = interval;
             match sync_once(&pool, &telegram, &limits).await {
                 Ok(r) => tracing::info!(
-                    "каналов: {}, новых постов: {}, с ошибкой: {}",
+                    "каналов: {}, новых постов: {}, оформлено: {}, с ошибкой: {}",
                     r.channels,
                     r.posts,
+                    r.details,
                     r.failed
                 ),
                 Err(SourceError::Wait(wait)) => {

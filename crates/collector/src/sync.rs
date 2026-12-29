@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use sqlx::PgPool;
+use sqlx::types::Json;
 
-use crate::source::{Batch, Channel, Source, SourceError};
+use crate::source::{Batch, Channel, Details, Source, SourceError};
 
 pub struct Limits {
     /// Сколько последних постов взять из канала, который видим впервые.
@@ -13,12 +14,16 @@ pub struct Limits {
     pub per_pass: usize,
     /// Пауза между каналами, чтобы не частить запросами.
     pub pause: Duration,
+    /// Пауза между постами, когда загружаем оформление и картинки.
+    pub details_pause: Duration,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub channels: usize,
     pub posts: usize,
+    /// Скольким постам загрузили оформление.
+    pub details: usize,
     pub failed: usize,
 }
 
@@ -54,7 +59,99 @@ pub async fn sync_once(
         }
         tokio::time::sleep(limits.pause).await;
     }
+    let ids: Vec<i64> = channels.iter().map(|c| c.id).collect();
+    report.details = fill_details(pool, source, &ids, limits.details_pause).await?;
     Ok(report)
+}
+
+/// После стольких неудач подряд ждём следующего обхода: скорее всего, пропала связь.
+const MAX_FAILURES: usize = 5;
+
+/// Загружает оформление и картинки постам, у которых их ещё нет, свежим первыми.
+/// Так же получают оформление посты, собранные до появления этой возможности.
+async fn fill_details(
+    pool: &PgPool,
+    source: &impl Source,
+    channels: &[i64],
+    pause: Duration,
+) -> Result<usize, SourceError> {
+    let posts: Vec<(i64, i64, i32, Option<i64>)> = sqlx::query_as(
+        "SELECT id, channel_id, message_id, grouped_id FROM posts
+         WHERE details_at IS NULL AND channel_id = ANY($1)
+         ORDER BY posted_at DESC, id DESC",
+    )
+    .bind(channels)
+    .fetch_all(pool)
+    .await
+    .map_err(db)?;
+
+    let (mut done, mut failures) = (0, 0);
+    for (id, channel_id, message_id, grouped_id) in posts {
+        match source.details(channel_id, message_id, grouped_id).await {
+            Ok(details) => {
+                save_details(pool, id, details).await.map_err(db)?;
+                done += 1;
+                failures = 0;
+            }
+            Err(SourceError::Other(e)) => {
+                tracing::warn!(post = id, "оформление не загружено: {e:#}");
+                failures += 1;
+                if failures == MAX_FAILURES {
+                    break;
+                }
+            }
+            Err(stop) => return Err(stop),
+        }
+        tokio::time::sleep(pause).await;
+    }
+    Ok(done)
+}
+
+async fn save_details(pool: &PgPool, id: i64, details: Option<Details>) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    match details {
+        // Пост удалили из канала: оставляем то, что успели собрать.
+        None => {
+            sqlx::query("UPDATE posts SET details_at = now() WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Some(details) => {
+            sqlx::query(
+                "UPDATE posts SET
+                     text = $2, links = $3, layout = $4, details_at = now(),
+                     -- Автор исправил пост: метки надо пересчитать.
+                     enriched_at = CASE WHEN text = $2 AND links = $3 THEN enriched_at END
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(&details.text)
+            .bind(&details.links)
+            .bind(Json(&details.layout))
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM pictures WHERE post_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            for (position, picture) in (0i32..).zip(&details.pictures) {
+                sqlx::query(
+                    "INSERT INTO pictures (post_id, position, width, height, video, bytes)
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(id)
+                .bind(position)
+                .bind(picture.width)
+                .bind(picture.height)
+                .bind(picture.video)
+                .bind(&picture.bytes)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+    tx.commit().await
 }
 
 fn db(error: sqlx::Error) -> SourceError {
@@ -91,7 +188,8 @@ async fn save_batch(pool: &PgPool, channel: &Channel, batch: Batch) -> sqlx::Res
                  media_count = posts.media_count + excluded.media_count,
                  links = posts.links || excluded.links,
                  -- Подпись могла прийти только сейчас: метки надо пересчитать.
-                 enriched_at = NULL
+                 enriched_at = NULL,
+                 details_at = NULL
              RETURNING xmax = 0",
         )
         .bind(channel.id)
@@ -121,19 +219,20 @@ async fn save_batch(pool: &PgPool, channel: &Channel, batch: Batch) -> sqlx::Res
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
 
     use anyhow::anyhow;
     use chrono::DateTime;
 
     use super::*;
-    use crate::source::{MediaKind, Post};
+    use crate::source::{Entity, Layout, MediaKind, Picture, Post};
 
     const LIMITS: Limits = Limits {
         first_time: 2,
         per_pass: 3,
         pause: Duration::ZERO,
+        details_pause: Duration::ZERO,
     };
 
     #[derive(Default)]
@@ -142,6 +241,7 @@ mod tests {
         posts: Vec<(i64, Post)>,
         broken: HashSet<i64>,
         flood: HashSet<i64>,
+        details: HashMap<i32, Details>,
         reads: Mutex<Vec<i64>>,
     }
 
@@ -191,6 +291,15 @@ mod tests {
                 last_seen_id: posts.last().map(|p| p.message_id),
                 posts,
             })
+        }
+
+        async fn details(
+            &self,
+            _channel_id: i64,
+            message_id: i32,
+            _grouped_id: Option<i64>,
+        ) -> Result<Option<Details>, SourceError> {
+            Ok(self.details.get(&message_id).cloned())
         }
     }
 
@@ -265,6 +374,47 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(album, (4, "Подпись".into(), 3));
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn posts_get_layout_and_pictures_once(pool: PgPool) {
+        let mut source = Fake::default().channel(1, [post(1), post(2)]);
+        let picture = |byte| Picture {
+            width: 800,
+            height: 600,
+            video: false,
+            bytes: vec![byte; 10],
+        };
+        let details = Details {
+            text: "Исправленный пост".into(),
+            layout: Layout {
+                entities: vec![Entity {
+                    kind: "bold",
+                    offset: 0,
+                    length: 5,
+                    url: None,
+                }],
+                ..Layout::default()
+            },
+            pictures: vec![picture(1), picture(2)],
+            ..Details::default()
+        };
+        source.details.insert(2, details);
+        let first = sync_once(&pool, &source, &LIMITS).await.unwrap();
+        let second = sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert_eq!((first.details, second.details), (2, 0));
+
+        let rows: Vec<(String, serde_json::Value, i64)> = sqlx::query_as(
+            "SELECT text, layout, (SELECT count(*) FROM pictures WHERE post_id = p.id)
+             FROM posts p ORDER BY message_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        // Первый пост в канале уже удалён: сохраняем то, что собрали.
+        assert_eq!((rows[0].0.as_str(), rows[0].2), ("Пост 1", 0));
+        assert_eq!((rows[1].0.as_str(), rows[1].2), ("Исправленный пост", 2));
+        assert_eq!(rows[1].1["entities"][0]["kind"], "bold");
     }
 
     #[sqlx::test(migrator = "feed_core::MIGRATOR")]

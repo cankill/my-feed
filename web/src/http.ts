@@ -32,6 +32,21 @@ function request(method: string, path: string, body?: unknown): Promise<Response
   return result
 }
 
+const pictures = new Map<number, Promise<string>>()
+
+/** `<img>` не умеет передавать ключ, поэтому скачиваем сами. */
+function picture(id: number): Promise<string> {
+  let url = pictures.get(id)
+  if (!url) {
+    url = send('GET', `/pictures/${id}`)
+      .then((response) => response.blob())
+      .then((blob) => URL.createObjectURL(blob))
+    url.catch(() => pictures.delete(id))
+    pictures.set(id, url)
+  }
+  return url
+}
+
 const afterParam = (after?: number) => (after === undefined ? '' : `?after=${after}`)
 
 export const http: Backend = {
@@ -42,5 +57,6 @@ export const http: Backend = {
     (await request('GET', `/swiped/${verdict}${afterParam(after)}`)).json(),
   swipe: (id, verdict, reason) => request('PUT', `/posts/${id}/swipe`, { verdict, reason }),
   undoSwipe: (id) => request('DELETE', `/posts/${id}/swipe`),
+  picture,
   onUnsent: () => () => {},
 }

@@ -1,6 +1,7 @@
 //! Обмен с телефоном двумя файлами:
 //!
-//! - `feed.bin` закреплён в закрытом канале, пишет его только компьютер;
+//! - `feed.bin` закреплён в закрытом канале, пишет его только компьютер
+//!   (рядом лежат картинки, см. `packs`);
 //! - `swipes.bin` закреплён в чате с ботом, пишет его только телефон.
 
 use std::collections::HashSet;
@@ -11,6 +12,7 @@ use sqlx::PgPool;
 
 use crate::bot::Bot;
 use crate::crypt::Crypt;
+use crate::packs::{Pack, Packs};
 
 pub const FEED: &str = "feed.bin";
 pub const SWIPES: &str = "swipes.bin";
@@ -25,6 +27,9 @@ struct Snapshot {
     remaining: i64,
     like: Vec<Post>,
     trash: Vec<Post>,
+    read: Vec<Post>,
+    /// В каком файле какие картинки.
+    packs: Vec<Pack>,
     /// Решения телефона, которые уже в базе: повторно присылать их не нужно.
     applied: Vec<String>,
 }
@@ -43,6 +48,7 @@ pub struct Phone {
     pub pool: PgPool,
     pub bot: Bot,
     pub crypt: Crypt,
+    place: String,
     pub channel: i64,
     pub owner: i64,
     seen_swipes: Option<String>,
@@ -50,11 +56,19 @@ pub struct Phone {
 }
 
 impl Phone {
-    pub fn new(pool: PgPool, bot: Bot, crypt: Crypt, channel: i64, owner: i64) -> Self {
+    pub fn new(
+        pool: PgPool,
+        bot: Bot,
+        crypt: Crypt,
+        place: String,
+        channel: i64,
+        owner: i64,
+    ) -> Self {
         Self {
             pool,
             bot,
             crypt,
+            place,
             channel,
             owner,
             seen_swipes: None,
@@ -107,11 +121,34 @@ impl Phone {
     /// Выкладывает ленту, если она изменилась. Возвращает, пришлось ли выкладывать.
     pub async fn push(&mut self) -> anyhow::Result<bool> {
         let feed = posts::feed(&self.pool, None, POSTS).await?;
+        let swiped = |verdict| posts::swiped(&self.pool, verdict, None, SWIPED);
+        let (like, trash, read) = (
+            swiped(Verdict::Like).await?,
+            swiped(Verdict::Trash).await?,
+            swiped(Verdict::Read).await?,
+        );
+        let pictures: Vec<i64> = [&feed.posts, &like, &read, &trash]
+            .into_iter()
+            .flatten()
+            .flat_map(|post| post.pictures.iter().map(|p| p.id))
+            .collect();
+        let packs = Packs {
+            pool: &self.pool,
+            bot: &self.bot,
+            crypt: &self.crypt,
+            channel: self.channel,
+            place: &self.place,
+        };
+        // Картинки не выложились — лента всё равно должна обновиться.
+        let uploaded = packs.upload(&pictures).await;
+        let packs = packs.having(&pictures).await?;
         let snapshot = Snapshot {
             posts: feed.posts,
             remaining: feed.remaining,
-            like: posts::swiped(&self.pool, Verdict::Like, None, SWIPED).await?,
-            trash: posts::swiped(&self.pool, Verdict::Trash, None, SWIPED).await?,
+            like,
+            trash,
+            read,
+            packs,
             applied: sqlx::query_scalar(
                 "SELECT key FROM phone_actions ORDER BY applied_at DESC, key LIMIT $1",
             )
@@ -120,13 +157,13 @@ impl Phone {
             .await?,
         };
         let plain = serde_json::to_vec(&snapshot)?;
-        if self.sent_feed.as_ref() == Some(&plain) {
-            return Ok(false);
+        let changed = self.sent_feed.as_ref() != Some(&plain);
+        if changed {
+            let sealed = self.crypt.seal(FEED, &plain)?;
+            self.bot.put(self.channel, FEED, sealed).await?;
+            self.sent_feed = Some(plain);
         }
-        let sealed = self.crypt.seal(FEED, &plain)?;
-        self.bot.put(self.channel, FEED, sealed).await?;
-        self.sent_feed = Some(plain);
-        Ok(true)
+        uploaded.map(|()| changed)
     }
 }
 
@@ -136,6 +173,7 @@ mod tests {
 
     use super::*;
     use crate::fake::Fake;
+    use crate::packs::PICTURES;
 
     const OWNER: i64 = 42;
     const CHANNEL: i64 = -1005;
@@ -145,6 +183,7 @@ mod tests {
             pool.clone(),
             Bot::new(base, "1:test").unwrap(),
             Crypt::new(&"0a".repeat(32)).unwrap(),
+            "place".into(),
             CHANNEL,
             OWNER,
         )
@@ -207,6 +246,7 @@ mod tests {
         assert_eq!(feed["remaining"], 0);
         assert_eq!(feed["trash"].as_array().unwrap().len(), 1);
         assert_eq!(feed["like"].as_array().unwrap().len(), 1);
+        assert_eq!(feed["read"][0]["id"], 1);
 
         // Телефон прислал старые решения вместе с отменой: старые второй раз не применяем.
         let undo = json!({"key": "c", "at": 4, "id": 3, "verdict": null});
@@ -234,6 +274,76 @@ mod tests {
 
         phone.bot.put(OWNER, SWIPES, vec![0; 64]).await.unwrap();
         assert!(phone.pull().await.is_err());
+    }
+
+    /// Содержимое всех пачек: номер картинки и её первый байт.
+    async fn pictures_on_phone(phone: &Phone, feed: &Value) -> Vec<(i64, u8)> {
+        let mut found = Vec::new();
+        for pack in feed["packs"].as_array().unwrap() {
+            let file_id = pack["file_id"].as_str().unwrap();
+            let bytes = phone.bot.download_by_id(file_id).await.unwrap();
+            let file = phone.crypt.open(PICTURES, &bytes).unwrap();
+            let (size, rest) = file.split_first_chunk::<4>().unwrap();
+            let (header, mut rest) = rest.split_at(u32::from_le_bytes(*size) as usize);
+            let header: Vec<(i64, usize)> = serde_json::from_slice(header).unwrap();
+            assert_eq!(
+                json!(header.iter().map(|h| h.0).collect::<Vec<_>>()),
+                pack["pictures"]
+            );
+            for (id, len) in header {
+                let (picture, tail) = rest.split_at(len);
+                found.push((id, picture[0]));
+                rest = tail;
+            }
+            assert!(rest.is_empty());
+        }
+        found.sort_unstable();
+        found
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn pictures_travel_in_packs_and_old_packs_are_reused(pool: PgPool) {
+        seed(&pool).await;
+        // По мегабайту: в пачку помещаются две картинки.
+        let add = "INSERT INTO pictures (post_id, position, width, height, video, bytes)
+                   SELECT id, 0, 800, 600, false,
+                          set_byte(convert_to(repeat('x', 1000000), 'UTF8'), 0, id::int)
+                   FROM posts WHERE id = ANY($1)";
+        sqlx::query(add)
+            .bind(vec![1i64, 2, 3])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let fake = Fake::start().await;
+        let mut phone = phone(&pool, &fake.base).await;
+        phone.push().await.unwrap();
+        let feed = published(&phone).await;
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM pictures ORDER BY post_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let expected: Vec<(i64, u8)> = ids.iter().copied().zip(1..).collect();
+        assert_eq!(pictures_on_phone(&phone, &feed).await, expected);
+        assert_eq!(fake.sent(), 3, "две пачки и лента");
+        assert!(!phone.push().await.unwrap());
+
+        // Пост с картинкой больше не нужен: место его пачки занимает новая.
+        sqlx::raw_sql(
+            "DELETE FROM posts WHERE id = 1;
+             INSERT INTO posts (channel_id, message_id, posted_at, text) VALUES (5, 9, now(), 'Новый')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(add)
+            .bind(vec![4i64])
+            .execute(&pool)
+            .await
+            .unwrap();
+        phone.push().await.unwrap();
+        let feed = published(&phone).await;
+        assert_eq!(pictures_on_phone(&phone, &feed).await.len(), 3);
+        assert_eq!(fake.sent(), 3, "новых сообщений в канале нет");
     }
 
     #[tokio::test]

@@ -3,9 +3,11 @@ mod crypt;
 #[cfg(test)]
 #[path = "../examples/fake_telegram.rs"]
 mod fake;
+mod packs;
 mod setup;
 mod sync;
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -76,7 +78,8 @@ async fn setup() -> anyhow::Result<()> {
 
 async fn run() -> anyhow::Result<()> {
     let bot = bot(&required_env("BOT_TOKEN")?)?;
-    let crypt = Crypt::new(&required_env("FEED_KEY")?)?;
+    let key = required_env("FEED_KEY")?;
+    let crypt = Crypt::new(&key)?;
     let (channel, owner) = (number("CHANNEL_ID")?, number("OWNER_ID")?);
     let pool = feed_core::connect(&required_env("DATABASE_URL")?).await?;
     if let Some(url) = optional_env("PAGE_URL")
@@ -85,7 +88,7 @@ async fn run() -> anyhow::Result<()> {
         tracing::warn!("кнопка «Лента» не поставлена: {e}");
     }
 
-    let mut phone = Phone::new(pool, bot, crypt, channel, owner);
+    let mut phone = Phone::new(pool, bot, crypt, place(channel, &key), channel, owner);
     let work = async {
         loop {
             let mut pause = PAUSE;
@@ -109,6 +112,13 @@ async fn run() -> anyhow::Result<()> {
         _ = terminate.recv() => {}
     }
     Ok(())
+}
+
+/// Метка канала и ключа. По ней видно, что старые файлы с картинками больше не годятся.
+fn place(channel: i64, key: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    key.trim().hash(&mut hasher);
+    format!("{channel}:{:016x}", hasher.finish())
 }
 
 /// Ошибка в файле с телефона не мешает выкладывать ленту, и наоборот.

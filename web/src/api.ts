@@ -1,11 +1,53 @@
 /** `read` — просто прочитал: пост уходит из ленты, но на обучение не влияет. */
 export type Verdict = 'like' | 'trash' | 'read'
-/** Решения, у которых есть свой список. */
-export type Listed = Exclude<Verdict, 'read'>
 export type Reason = 'ad' | 'exclude' | 'off_topic' | 'seen'
 export type Media = 'photo' | 'video' | 'audio' | 'file' | 'poll' | 'other'
 
 export type AdSign = 'erid' | 'label' | 'advertiser' | 'promo' | 'betting' | 'offer'
+
+/** Размеченный кусок текста, отступы как в строках JavaScript. */
+export interface Entity {
+  kind:
+    | 'bold'
+    | 'italic'
+    | 'underline'
+    | 'strike'
+    | 'code'
+    | 'pre'
+    | 'spoiler'
+    | 'quote'
+    | 'long_quote'
+    | 'link'
+    | 'url'
+    | 'email'
+    | 'phone'
+    | 'mention'
+  offset: number
+  length: number
+  url?: string
+}
+
+export interface Preview {
+  url: string
+  site: string | null
+  title: string | null
+  description: string | null
+}
+
+/** Оформление автора. Пустое, пока сборщик его не загрузил. */
+export interface Layout {
+  entities?: Entity[]
+  preview?: Preview
+  buttons?: { text: string; url: string }[][]
+  text_first?: boolean
+}
+
+export interface Picture {
+  id: number
+  width: number
+  height: number
+  video: boolean
+}
 
 export interface Post {
   id: number
@@ -17,6 +59,8 @@ export interface Post {
   media_count: number
   reason: Reason | null
   ad_signs: AdSign[]
+  layout: Layout
+  pictures: Picture[]
   /** Общий номер у всех постов об одной новости. */
   story: number
   /** Та же новость в других каналах. */
@@ -44,9 +88,11 @@ export interface Backend {
   loginLabel: string | null
   saveLogin(text: string): void
   loadFeed(after?: number): Promise<FeedPage>
-  loadSwiped(verdict: Listed, after?: number): Promise<Post[]>
+  loadSwiped(verdict: Verdict, after?: number): Promise<Post[]>
   swipe(id: number, verdict: Verdict, reason?: Reason): Promise<unknown>
   undoSwipe(id: number): Promise<unknown>
+  /** Адрес картинки для `<img>`. `undefined`, если её ещё не прислали. */
+  picture(id: number): Promise<string | undefined>
   /** Сообщает, сколько решений ещё не отправлено. */
   onUnsent(listener: (count: number) => void): () => void
 }
