@@ -119,8 +119,8 @@ mod tests {
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO posts (channel_id, message_id, posted_at, text)
-             SELECT 5, i, to_timestamp(1800000000 + i / 2), 'Пост ' || i
+            "INSERT INTO posts (channel_id, message_id, posted_at, text, enriched_at)
+             SELECT 5, i, to_timestamp(1800000000 + i / 2), 'Пост ' || i, now()
              FROM generate_series(1, $1) i ORDER BY i",
         )
         .bind(n)

@@ -41,7 +41,7 @@ export function Swiped({ verdict, onError }: Props) {
       {posts?.length === 0 && <p className="empty">Здесь пока пусто</p>}
       {posts?.map((post) => (
         <article key={post.id} className="item">
-          {post.reason && <p className="media">{reasons[post.reason]}</p>}
+          {post.reason && !(post.reason === 'ad' && post.ad_signs.length > 0) && <p className="media">{reasons[post.reason]}</p>}
           <PostView post={post} />
           <button onClick={() => giveBack(post)}>Вернуть в ленту</button>
         </article>

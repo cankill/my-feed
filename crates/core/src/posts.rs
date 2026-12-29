@@ -132,6 +132,9 @@ macro_rules! select_post {
 
 /// Неразобранные новости, свежие первыми. Новость показываем один раз, самым ранним постом.
 /// Свайп любого из её постов закрывает новость целиком, вместе с будущими повторами.
+///
+/// Новый пост ждёт проверки на рекламу. Если проверка не работает, через две минуты он
+/// покажется и без неё.
 pub async fn feed(pool: &PgPool, after: Option<i64>, limit: i64) -> sqlx::Result<Feed> {
     let rows: Vec<Row> = sqlx::query_as(select_post!(
         "NULL",
@@ -139,6 +142,7 @@ pub async fn feed(pool: &PgPool, after: Option<i64>, limit: i64) -> sqlx::Result
          WHERE NOT EXISTS (SELECT 1 FROM posts e
                            WHERE e.story = p.story
                              AND (e.posted_at, e.id) < (p.posted_at, p.id))
+           AND (p.enriched_at IS NOT NULL OR p.collected_at < now() - interval '2 minutes')
            AND NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
                            WHERE m.story = p.story)
            AND ($1::bigint IS NULL
@@ -152,7 +156,8 @@ pub async fn feed(pool: &PgPool, after: Option<i64>, limit: i64) -> sqlx::Result
     .await?;
     let remaining = sqlx::query_scalar(
         "SELECT count(DISTINCT p.story) FROM posts p
-         WHERE NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
+         WHERE (p.enriched_at IS NOT NULL OR p.collected_at < now() - interval '2 minutes')
+           AND NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
                            WHERE m.story = p.story)",
     )
     .fetch_one(pool)
@@ -216,7 +221,8 @@ pub async fn swipe(
         "INSERT INTO swipes (post_id, verdict, reason)
          SELECT id, $2, $3 FROM posts WHERE id = $1
          ON CONFLICT (post_id) DO UPDATE
-             SET verdict = excluded.verdict, reason = excluded.reason, swiped_at = now()",
+             SET verdict = excluded.verdict, reason = excluded.reason, swiped_at = now(),
+                 auto = false",
     )
     .bind(id)
     .bind(verdict.as_str())
@@ -227,10 +233,15 @@ pub async fn swipe(
 }
 
 /// Возвращает новость в ленту, даже если до склейки разобрали несколько её постов.
+/// Рекламой программа её больше не сочтёт.
 pub async fn undo(pool: &PgPool, id: i64) -> sqlx::Result<()> {
     sqlx::query(
-        "DELETE FROM swipes s USING posts m, posts p
-         WHERE p.id = $1 AND m.story = p.story AND s.post_id = m.id",
+        "WITH story AS (
+             SELECT m.id FROM posts p JOIN posts m ON m.story = p.story WHERE p.id = $1
+         ), kept AS (
+             UPDATE posts SET returned = true WHERE id IN (SELECT id FROM story)
+         )
+         DELETE FROM swipes WHERE post_id IN (SELECT id FROM story)",
     )
     .bind(id)
     .execute(pool)

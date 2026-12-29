@@ -192,8 +192,8 @@ mod tests {
     async fn seed(pool: &PgPool) {
         sqlx::raw_sql(
             "INSERT INTO channels (id, title) VALUES (5, 'Канал');
-             INSERT INTO posts (channel_id, message_id, posted_at, text)
-             SELECT 5, i, to_timestamp(1800000000 + i), 'Пост ' || i FROM generate_series(1, 3) i",
+             INSERT INTO posts (channel_id, message_id, posted_at, text, enriched_at)
+             SELECT 5, i, to_timestamp(1800000000 + i), 'Пост ' || i, now() FROM generate_series(1, 3) i",
         )
         .execute(pool)
         .await
@@ -330,7 +330,8 @@ mod tests {
         // Пост с картинкой больше не нужен: место его пачки занимает новая.
         sqlx::raw_sql(
             "DELETE FROM posts WHERE id = 1;
-             INSERT INTO posts (channel_id, message_id, posted_at, text) VALUES (5, 9, now(), 'Новый')",
+             INSERT INTO posts (channel_id, message_id, posted_at, text, enriched_at)
+             VALUES (5, 9, now(), 'Новый', now())",
         )
         .execute(&pool)
         .await

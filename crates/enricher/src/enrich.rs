@@ -1,4 +1,5 @@
-//! Обработка новых постов: признаки рекламы и связь с уже известными новостями.
+//! Обработка новых постов: связь с уже известными новостями и реклама, которая сразу
+//! уходит в мусорку.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -94,6 +95,20 @@ pub async fn enrich_batch(pool: &PgPool) -> sqlx::Result<Report> {
         .execute(&mut *tx)
         .await?;
     }
+    // Решение человека важнее: разобранные и возвращённые им новости не трогаем.
+    sqlx::query(
+        "INSERT INTO swipes (post_id, verdict, reason, auto)
+         SELECT DISTINCT ON (p.story) p.id, 'trash', 'ad', true
+         FROM posts p
+         WHERE p.id = ANY($1) AND p.ad_signs && $2
+           AND NOT EXISTS (SELECT 1 FROM posts m LEFT JOIN swipes s ON s.post_id = m.id
+                           WHERE m.story = p.story AND (m.returned OR s.post_id IS NOT NULL))
+         ORDER BY p.story, p.posted_at, p.id",
+    )
+    .bind(&ids)
+    .bind(ads::MARKED.map(str::to_owned).to_vec())
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(report)
 }
@@ -149,6 +164,49 @@ mod tests {
         assert_eq!(enrich_batch(&pool).await.unwrap().repeats, 1);
         assert_eq!(story(&pool, repeat).await, first);
         assert_eq!(story(&pool, ad).await, ad);
+    }
+
+    async fn in_trash(pool: &PgPool) -> Vec<(i64, bool)> {
+        sqlx::query_as("SELECT post_id, auto FROM swipes WHERE verdict = 'trash' ORDER BY post_id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn marked_ads_go_to_trash_until_returned(pool: PgPool) {
+        const AD: &str =
+            "Новая коллекция кроссовок уже в магазинах города, приходите. erid: 2VtzqwXyZab";
+        let ad = add(&pool, 1, 1, AD).await;
+        add(&pool, 1, 2, "Только сегодня скидка до 40% на курс").await;
+        let liked = add(&pool, 1, 3, "Лучшая реклама\n\n#реклама").await;
+        feed_core::posts::swipe(&pool, liked, feed_core::posts::Verdict::Like, None)
+            .await
+            .unwrap();
+        let before = feed_core::posts::feed(&pool, None, 10).await.unwrap();
+        assert_eq!(before.remaining, 0, "непроверенные посты ещё не показываем");
+
+        enrich_batch(&pool).await.unwrap();
+        assert_eq!(in_trash(&pool).await, [(ad, true)]);
+        let feed = feed_core::posts::feed(&pool, None, 10).await.unwrap();
+        assert_eq!((feed.posts.len(), feed.remaining), (1, 1));
+
+        // Вернули в ленту: ни пересчёт, ни повтор в другом канале её не выбросят.
+        feed_core::posts::undo(&pool, ad).await.unwrap();
+        sqlx::query("UPDATE posts SET enriched_at = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let repeat = add(&pool, 2, 4, AD).await;
+        enrich_batch(&pool).await.unwrap();
+        assert_eq!(story(&pool, repeat).await, ad);
+        assert_eq!(in_trash(&pool).await, []);
+
+        // Выбросил человек — это уже его решение.
+        feed_core::posts::swipe(&pool, ad, feed_core::posts::Verdict::Trash, None)
+            .await
+            .unwrap();
+        assert_eq!(in_trash(&pool).await, [(ad, false)]);
     }
 
     #[sqlx::test(migrator = "feed_core::MIGRATOR")]
