@@ -12,6 +12,8 @@ pub struct Channel {
     pub username: Option<String>,
     /// Номер последнего сообщения. Если он не вырос, канал можно не читать.
     pub latest_message_id: i32,
+    /// Сколько сообщений в канале ещё не прочитано в самом Telegram.
+    pub unread: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

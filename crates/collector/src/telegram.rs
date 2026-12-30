@@ -97,6 +97,10 @@ impl Source for Telegram {
                     .or_else(|| channel.usernames().first().copied())
                     .map(str::to_owned),
                 latest_message_id: dialog.last_message.as_ref().map_or(0, Message::id),
+                unread: match &dialog.raw {
+                    tl::enums::Dialog::Dialog(d) => d.unread_count.try_into().unwrap_or(0),
+                    _ => 0,
+                },
             });
         }
         *self.refs.lock().unwrap() = refs;

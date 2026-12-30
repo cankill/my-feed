@@ -78,6 +78,7 @@ async fn run() -> anyhow::Result<()> {
 
     let limits = Limits {
         first_time: 20,
+        first_time_max: 1000,
         per_pass: 100,
         pause: Duration::from_secs(1),
         details_pause: Duration::from_millis(300),

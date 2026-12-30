@@ -9,7 +9,9 @@ use crate::source::{Batch, Channel, Details, Source, SourceError};
 
 pub struct Limits {
     /// Сколько последних постов взять из канала, который видим впервые.
+    /// Если непрочитанных больше, берём их все, но не больше `first_time_max`.
     pub first_time: usize,
+    pub first_time_max: usize,
     /// Сколько новых постов брать за раз. Остаток заберёт следующий обход.
     pub per_pass: usize,
     /// Пауза между каналами, чтобы не частить запросами.
@@ -57,7 +59,10 @@ pub async fn sync_once(
             continue;
         }
         let (after, limit) = match last_id {
-            0 => (None, limits.first_time),
+            0 => {
+                let unread = channel.unread.min(limits.first_time_max);
+                (None, limits.first_time.max(unread))
+            }
             id => (Some(id), limits.per_pass),
         };
         match source.posts(channel.id, after, limit).await {
@@ -241,6 +246,7 @@ mod tests {
 
     const LIMITS: Limits = Limits {
         first_time: 2,
+        first_time_max: 4,
         per_pass: 3,
         pause: Duration::ZERO,
         details_pause: Duration::ZERO,
@@ -289,6 +295,7 @@ mod tests {
                 title: format!("Канал {id}"),
                 username: None,
                 latest_message_id: posts.last().map_or(0, |(_, p)| p.message_id),
+                unread: 0,
             });
             self.posts.extend(posts);
             self
@@ -384,6 +391,19 @@ mod tests {
         assert_eq!(message_ids(&pool).await, [4, 5, 6, 7, 8]);
         sync_once(&pool, &source, &LIMITS).await.unwrap();
         assert_eq!(message_ids(&pool).await, [4, 5, 6, 7, 8, 9]);
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn new_channel_brings_all_unread_posts(pool: PgPool) {
+        let mut source = Fake::default()
+            .channel(1, (1..=9).map(post))
+            .channel(2, (1..=9).map(post))
+            .channel(3, (1..=9).map(post));
+        source.channels[0].unread = 3;
+        source.channels[1].unread = 1;
+        source.channels[2].unread = 100;
+        sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert_eq!(message_ids(&pool).await, [7, 8, 9, 8, 9, 6, 7, 8, 9]);
     }
 
     #[sqlx::test(migrator = "feed_core::MIGRATOR")]
