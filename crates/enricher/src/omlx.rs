@@ -52,7 +52,12 @@ impl Omlx {
 
     pub async fn unload(&self) -> anyhow::Result<()> {
         let url = format!("{}/v1/models/{}/unload", self.base, self.model);
-        self.send(self.http.post(url)).await?;
+        let request = self.http.post(url).bearer_auth(&self.key);
+        let status = request.send().await.context("oMLX не отвечает")?.status();
+        // 400 значит, что модель и так не загружена.
+        if !status.is_success() && status != reqwest::StatusCode::BAD_REQUEST {
+            bail!("oMLX ответила ошибкой {status}");
+        }
         Ok(())
     }
 

@@ -59,7 +59,8 @@ docker compose logs -f collector
 и на телефоне: он сделан заранее на вашем компьютере. Нужен Mac с программой
 [oMLX](https://github.com/jundot/omlx) и любой языковой моделью в ней.
 
-Впишите в `.env` ключ API из настроек oMLX (`OMLX_KEY`) и название модели (`OMLX_MODEL`), затем:
+Впишите в `.env` ключ API из настроек oMLX (`OMLX_KEY`) и название модели (`OMLX_MODEL`).
+Если oMLX работает не на порту 8000, укажите его в `OMLX_PORT`. Затем:
 
 ```bash
 docker compose up -d

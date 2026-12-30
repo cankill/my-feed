@@ -97,6 +97,55 @@ pub fn mark(text: &str, entities: &[Entity]) -> Marked {
 impl Marked {
     /// Собирает перевод. `None`, если модель потеряла или перепутала метки.
     pub fn restore(&self, answer: &str) -> Option<(String, Vec<Entity>)> {
+        let (text, entities, seen) = self.build(answer)?;
+        (seen == self.tagged.len()).then_some((text, entities))
+    }
+
+    /// Собирает перевод с теми метками, которые уцелели. Лишние и непарные убирает.
+    pub fn salvage(&self, answer: &str) -> Option<(String, Vec<Entity>)> {
+        let tags: Vec<_> = TAG
+            .captures_iter(answer)
+            .filter_map(|tag| {
+                let id = tag[2].parse::<usize>().ok();
+                Some((tag.get(0)?.range(), tag[1].is_empty(), id))
+            })
+            .collect();
+        let mut keep = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut open: Vec<(usize, usize)> = Vec::new();
+        for (at, (_, opens, id)) in tags.iter().enumerate() {
+            let Some(id) = id.filter(|id| self.tagged.contains(id)) else {
+                continue;
+            };
+            if *opens {
+                if !seen.contains(&id) {
+                    open.push((id, at));
+                }
+            } else if let Some(depth) = open.iter().rposition(|(o, _)| *o == id) {
+                // Всё, что открыто внутри и не закрыто, отбрасываем.
+                keep.extend([open[depth].1, at]);
+                open.truncate(depth);
+                seen.insert(id);
+            }
+        }
+        let mut clean = String::new();
+        let mut from = 0;
+        for (at, (range, _, _)) in tags.iter().enumerate() {
+            let to = if keep.contains(&at) {
+                range.end
+            } else {
+                range.start
+            };
+            clean.push_str(&answer[from..to]);
+            from = range.end;
+        }
+        clean.push_str(&answer[from..]);
+        let (text, entities, _) = self.build(&clean)?;
+        Some((text, entities))
+    }
+
+    /// Текст, разметка и число найденных меток. `None`, если метки не складываются.
+    fn build(&self, answer: &str) -> Option<(String, Vec<Entity>, usize)> {
         let answer = answer.trim();
         let mut out: Vec<u16> = Vec::new();
         let mut found = Vec::new();
@@ -148,11 +197,11 @@ impl Marked {
             }
         }
         out.extend(answer[at..].encode_utf16());
-        if !open.is_empty() || seen.len() != self.tagged.len() {
+        if !open.is_empty() {
             return None;
         }
         found.sort_by_key(|e| (e.offset, usize::MAX - e.length));
-        Some((String::from_utf16(&out).ok()?, found))
+        Some((String::from_utf16(&out).ok()?, found, seen.len()))
     }
 }
 
@@ -233,6 +282,37 @@ mod tests {
             "<x0>Большие</x0> <x0>очень</x0> <x1>новости</x1>",
         ] {
             assert!(marked.restore(answer).is_none(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn surviving_tags_are_kept() {
+        let marked = mark(
+            "Big news",
+            &entities(json!([
+                {"kind": "bold", "offset": 0, "length": 3},
+                {"kind": "italic", "offset": 4, "length": 4},
+            ])),
+        );
+        let (bold, italic) = (pair("bold", "Большие"), pair("italic", "новости"));
+        for (answer, expected) in [
+            ("Большие новости", vec![]),
+            ("<x0>Большие</x0> новости", vec![bold.clone()]),
+            ("<x0>Большие</x0> <x1>новости", vec![bold.clone()]),
+            ("Большие</x0> <x1>новости</x1>", vec![italic.clone()]),
+            (
+                "<x0>Большие <x1></x0>новости</x1>",
+                vec![pair("bold", "Большие ")],
+            ),
+            (
+                "<x7><x0>Большие</x0></x7> <x1>новости</x1>",
+                vec![bold.clone(), italic],
+            ),
+            ("<x0>Большие</x0> <x0>новости</x0>", vec![bold]),
+        ] {
+            let (text, found) = marked.salvage(answer).unwrap();
+            assert_eq!(text, "Большие новости", "{answer}");
+            assert_eq!(pieces(&text, &found), expected, "{answer}");
         }
     }
 }

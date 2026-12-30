@@ -142,20 +142,26 @@ async fn translate_text(
     entities: &[Entity],
 ) -> anyhow::Result<Option<(String, Vec<Entity>)>> {
     let marked = mark(text, entities);
-    // Метки изредка теряются. Вторая попытка, а потом перевод без разметки.
+    // Метки и отдельные слова изредка теряются. Лучшее из двух попыток берём как есть.
+    let mut best: Option<(String, Vec<Entity>)> = None;
     for _ in 0..2 {
-        if let Some(answer) = model.ask(PROMPT, &marked.text).await?
-            && let Some(found) = marked.restore(&answer)
+        let Some(answer) = model.ask(PROMPT, &marked.text).await? else {
+            continue;
+        };
+        if let Some(found) = marked.restore(&answer)
             && is_russian(&found.0)
+            && !has_stray_hieroglyphs(text, &found.0)
         {
             return Ok(Some(found));
         }
+        if let Some(found) = marked.salvage(&answer)
+            && is_russian(&found.0)
+            && best.as_ref().is_none_or(|b| found.1.len() > b.1.len())
+        {
+            best = Some(found);
+        }
     }
-    let plain = model.ask(PROMPT, text).await?;
-    Ok(plain
-        .map(|t| t.trim().to_owned())
-        .filter(|t| is_russian(t))
-        .map(|t| (t, Vec::new())))
+    Ok(best)
 }
 
 async fn translate_line(model: &Omlx, line: Option<&str>) -> anyhow::Result<Option<String>> {
@@ -169,6 +175,12 @@ async fn translate_line(model: &Omlx, line: Option<&str>) -> anyhow::Result<Opti
     Ok(answer
         .map(|a| a.trim().to_owned())
         .filter(|a| is_russian(a)))
+}
+
+/// Модель изредка вставляет китайские слова, которых не было в посте.
+fn has_stray_hieroglyphs(source: &str, translation: &str) -> bool {
+    let any = |text: &str| text.chars().any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'));
+    any(translation) && !any(source)
 }
 
 /// Модель могла вернуть исходный текст. В переводе должны быть русские слова.
@@ -210,7 +222,7 @@ mod tests {
                     "Компилятор <x0>Rust</x0> стал вдвое быстрее на больших проектах"
                 }
                 "Release notes" => "Что нового",
-                // Метку модель теряет, поэтому дойдёт до перевода без разметки.
+                // Метку модель теряет, поэтому перевод останется без разметки.
                 text if text.contains("Kernel") => "Вышло новое ядро",
                 text => text,
             };
@@ -313,6 +325,13 @@ mod tests {
             !log.iter().any(|p| p.ends_with("/unload")),
             "модель занята не нами"
         );
+    }
+
+    #[test]
+    fn stray_hieroglyphs_are_noticed() {
+        assert!(has_stray_hieroglyphs("New model", "Новая 模型"));
+        assert!(!has_stray_hieroglyphs("New 模型", "Новая 模型"));
+        assert!(!has_stray_hieroglyphs("New model", "Новая модель"));
     }
 
     #[test]

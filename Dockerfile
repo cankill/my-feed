@@ -25,12 +25,13 @@ ENV SESSION_PATH=/data/telegram.session
 ENTRYPOINT ["collector"]
 CMD ["run"]
 
-FROM base AS enricher
-COPY --from=rust /usr/local/bin/enricher /usr/local/bin/
-CMD ["enricher"]
-
 FROM debian:bookworm-slim AS certs
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
+
+FROM base AS enricher
+COPY --from=certs /etc/ssl/certs /etc/ssl/certs
+COPY --from=rust /usr/local/bin/enricher /usr/local/bin/
+CMD ["enricher"]
 
 FROM base AS phone
 COPY --from=certs /etc/ssl/certs /etc/ssl/certs
