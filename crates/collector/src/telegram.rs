@@ -7,13 +7,14 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use chrono::DateTime;
-use grammers_client::media::{Media, Photo, PhotoSize};
+use grammers_client::media::{Document, Media, Photo, PhotoSize};
 use grammers_client::message::Message;
 use grammers_client::peer::Peer;
 use grammers_client::{Client, SignInError, tl};
 use grammers_mtsender::{InvocationError, SenderPool};
 use grammers_session::types::PeerRef;
 
+use crate::rich::{Article, article};
 use crate::session::EncryptedSession;
 use crate::source::{
     Batch, Button, Channel, Details, Entity, Layout, MediaKind, Picture, Post, Preview, Source,
@@ -156,25 +157,40 @@ impl Source for Telegram {
             return Ok(None);
         };
 
-        let (text, entities) = trimmed(main.text(), entities(main));
+        let mut media: Vec<Media> = parts.iter().filter_map(Message::media).collect();
+        let mut links: Vec<String> = parts.iter().flat_map(hidden_links).collect();
+        let (text, entities) = match rich(main) {
+            Some(short) => {
+                let full = match short.part {
+                    true => self.full_article(peer, main.id()).await?,
+                    false => None,
+                };
+                let rich = full.as_ref().unwrap_or(short);
+                let article = article(rich);
+                media.extend(article_media(rich, &article));
+                links = urls(&article.entities).chain(button_urls(main)).collect();
+                trimmed(&article.text, article.entities)
+            }
+            None => content(main),
+        };
         let mut details = Details {
             text,
-            links: parts.iter().flat_map(hidden_links).collect(),
+            links,
             layout: Layout {
                 entities,
                 preview: None,
                 buttons: buttons(main),
                 text_first: matches!(&main.raw,
                     tl::enums::Message::Message(m) if m.invert_media),
+                files: media.iter().filter_map(file_name).collect(),
             },
             pictures: Vec::new(),
         };
-        for part in &parts {
-            let Some(media) = part.media() else { continue };
-            if let Some(preview) = preview(&media) {
+        for media in &media {
+            if let Some(preview) = preview(media) {
                 details.layout.preview = Some(preview);
             }
-            if let Some((sizes, video)) = picture_sizes(&media)
+            if let Some((sizes, video)) = picture_sizes(media)
                 && let Some(size) = best_size(sizes)
             {
                 details.pictures.extend(self.picture(size, video).await?);
@@ -197,6 +213,31 @@ impl Telegram {
     fn peer(&self, channel_id: i64) -> anyhow::Result<PeerRef> {
         let peer = self.refs.lock().unwrap().get(&channel_id).copied();
         peer.ok_or_else(|| anyhow!("канал {channel_id} не найден среди подписок"))
+    }
+
+    /// Длинную статью Telegram присылает с сообщением не целиком, полную отдаёт отдельно.
+    async fn full_article(
+        &self,
+        peer: PeerRef,
+        id: i32,
+    ) -> Result<Option<tl::types::RichMessage>, SourceError> {
+        use tl::enums::messages::Messages as M;
+        let request = tl::functions::messages::GetRichMessage {
+            peer: peer.into(),
+            id,
+        };
+        let messages = match self.client.invoke(&request).await.map_err(convert)? {
+            M::Messages(m) => m.messages,
+            M::Slice(m) => m.messages,
+            M::ChannelMessages(m) => m.messages,
+            M::NotModified(_) => Vec::new(),
+        };
+        Ok(messages.into_iter().find_map(|message| match message {
+            tl::enums::Message::Message(m) if m.id == id => m
+                .rich_message
+                .map(|tl::enums::RichMessage::Message(rich)| rich),
+            _ => None,
+        }))
     }
 
     /// `None`, если Telegram отказался отдать именно эту картинку: пост покажем без неё.
@@ -354,14 +395,71 @@ fn trimmed(text: &str, entities: Vec<Entity>) -> (String, Vec<Entity>) {
     (text.to_owned(), entities)
 }
 
+/// Статья внутри сообщения. Обычный текст у такого поста пустой.
+fn rich(message: &Message) -> Option<&tl::types::RichMessage> {
+    if !message.text().trim().is_empty() {
+        return None;
+    }
+    message
+        .rich_message()
+        .map(|tl::enums::RichMessage::Message(rich)| rich)
+}
+
+fn content(message: &Message) -> (String, Vec<Entity>) {
+    match rich(message).map(article) {
+        Some(article) => trimmed(&article.text, article.entities),
+        None => trimmed(message.text(), entities(message)),
+    }
+}
+
+/// Картинки и файлы статьи в том порядке, в каком они в ней стоят.
+fn article_media(rich: &tl::types::RichMessage, article: &Article) -> Vec<Media> {
+    let photos = rich.photos.iter().cloned().map(Photo::from_raw);
+    let mut found: HashMap<i64, Media> = photos.map(|p| (p.id(), Media::Photo(p))).collect();
+    for document in &rich.documents {
+        let document = Document::from_raw_media(tl::types::MessageMediaDocument {
+            nopremium: false,
+            spoiler: false,
+            video: false,
+            round: false,
+            voice: false,
+            document: Some(document.clone()),
+            alt_documents: None,
+            video_cover: None,
+            video_timestamp: None,
+            ttl_seconds: None,
+        });
+        found.insert(document.id(), Media::Document(document));
+    }
+    let order = article.media.iter();
+    order.filter_map(|id| found.remove(id)).collect()
+}
+
+/// Название файла. У песни — исполнитель и название, у видео показываем кадр, а не имя.
+fn file_name(media: &Media) -> Option<String> {
+    let Media::Document(doc) = media else {
+        return None;
+    };
+    if doc.mime_type().unwrap_or_default().starts_with("video/") {
+        return None;
+    }
+    let song = doc.audio_title().filter(|t| !t.trim().is_empty());
+    let name = match (song, doc.performer().filter(|p| !p.trim().is_empty())) {
+        (Some(title), Some(performer)) => format!("{performer} — {title}"),
+        (Some(title), None) => title.to_owned(),
+        (None, _) => doc.name()?.to_owned(),
+    };
+    (!name.trim().is_empty()).then_some(name)
+}
+
 /// `None` для служебных сообщений («канал переименован») и пустых постов.
 fn to_post(message: &Message) -> Option<Post> {
     if message.action().is_some() {
         return None;
     }
-    let text = message.text().trim().to_owned();
+    let (text, _) = content(message);
     let mut media = message.media().and_then(|m| media_kind(&m));
-    // Новый вид постов, текст которых хранится отдельно: показываем хотя бы ссылку на них.
+    // В статье могут быть одни картинки: они загрузятся вместе с оформлением.
     if text.is_empty() && message.rich_message().is_some() {
         media = media.or(Some(MediaKind::Other));
     }
@@ -379,16 +477,16 @@ fn to_post(message: &Message) -> Option<Post> {
 }
 
 fn hidden_links(message: &Message) -> Vec<String> {
-    let in_text = message
-        .fmt_entities()
-        .into_iter()
-        .flatten()
-        .filter_map(|entity| match entity {
-            tl::enums::MessageEntity::TextUrl(link) => Some(link.url.clone()),
-            _ => None,
-        });
-    let in_buttons = buttons(message).into_iter().flatten().map(|b| b.url);
-    in_text.chain(in_buttons).collect()
+    let (_, entities) = content(message);
+    urls(&entities).chain(button_urls(message)).collect()
+}
+
+fn urls(entities: &[Entity]) -> impl Iterator<Item = String> {
+    entities.iter().filter_map(|e| e.url.clone())
+}
+
+fn button_urls(message: &Message) -> impl Iterator<Item = String> + use<> {
+    buttons(message).into_iter().flatten().map(|b| b.url)
 }
 
 /// Кнопки со ссылками под постом, по рядам. Остальные кнопки работают только в Telegram.

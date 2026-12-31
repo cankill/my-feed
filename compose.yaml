@@ -39,7 +39,7 @@ services:
     build: { context: ., target: enricher }
     environment:
       DATABASE_URL: *database-url
-      # Переводит модель в oMLX на этом же компьютере, вне Docker.
+      # Переводит и ищет пересказы модель в oMLX на этом же компьютере, вне Docker.
       OMLX_URL: http://host.docker.internal:${OMLX_PORT:-8000}
       OMLX_KEY: ${OMLX_KEY:-}
       OMLX_MODEL: ${OMLX_MODEL:-}

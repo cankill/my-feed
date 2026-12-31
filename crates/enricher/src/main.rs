@@ -1,10 +1,12 @@
-//! Ищет рекламу, дайджесты и повторы, переводит иностранные посты. Работает отдельно: если остановится, лента продолжит открываться.
+//! Ищет рекламу, дайджесты и повторы, переводит иностранные посты.
+//! Работает отдельно: если остановится, лента продолжит открываться.
 
 mod ads;
 mod digest;
 mod enrich;
 mod markup;
 mod omlx;
+mod same;
 mod stories;
 mod translate;
 
@@ -17,13 +19,14 @@ use tracing_subscriber::EnvFilter;
 
 use crate::enrich::enrich_batch;
 use crate::omlx::Omlx;
+use crate::same::compare_batch;
 use crate::translate::translate_batch;
 
 const IDLE: Duration = Duration::from_secs(15);
 /// Сколько ждать, если oMLX выключена.
 const NO_MODEL: Duration = Duration::from_secs(60);
 
-/// `None`, если перевод не настроен.
+/// `None`, если модель не настроена.
 fn model() -> anyhow::Result<Option<Omlx>> {
     let (Some(key), Some(model)) = (optional_env("OMLX_KEY"), optional_env("OMLX_MODEL")) else {
         return Ok(None);
@@ -32,30 +35,38 @@ fn model() -> anyhow::Result<Option<Omlx>> {
     Omlx::new(base, key, model).map(Some)
 }
 
-async fn translate(pool: &PgPool, model: Option<Omlx>) {
+/// Всё, для чего нужна модель: перевод, а потом поиск повторов, в том числе по переводу.
+async fn ask_model(pool: &PgPool, model: &Omlx) -> anyhow::Result<()> {
+    let translated = translate_batch(pool, model).await?;
+    if translated > 0 {
+        tracing::info!("переведено: {translated}");
+    }
+    let repeats = compare_batch(pool, model).await?;
+    if repeats > 0 {
+        tracing::info!("та же новость другими словами: {repeats}");
+    }
+    Ok(())
+}
+
+async fn work_with_model(pool: &PgPool, model: Option<Omlx>) {
     let Some(model) = model else {
-        tracing::info!("перевод выключен: не заданы OMLX_KEY и OMLX_MODEL");
+        tracing::info!("перевод и поиск пересказов выключены: не заданы OMLX_KEY и OMLX_MODEL");
         return std::future::pending().await;
     };
     let mut available = true;
     loop {
-        match translate_batch(pool, &model).await {
-            Ok(done) => {
-                available = true;
-                if done > 0 {
-                    tracing::info!("переведено: {done}");
-                }
-                tokio::time::sleep(IDLE).await;
-            }
-            Err(e) => {
-                // oMLX может быть выключена подолгу, одной записи в журнале достаточно.
-                if available {
-                    tracing::warn!("перевод подождёт: {e:#}");
-                }
-                available = false;
-                tokio::time::sleep(NO_MODEL).await;
-            }
+        let result = ask_model(pool, &model).await;
+        if let Err(e) = model.release().await {
+            tracing::warn!("модель осталась в памяти: {e:#}");
         }
+        // oMLX может быть выключена подолгу, одной записи в журнале достаточно.
+        if let Err(e) = &result
+            && available
+        {
+            tracing::warn!("перевод и поиск пересказов подождут: {e:#}");
+        }
+        available = result.is_ok();
+        tokio::time::sleep(if available { IDLE } else { NO_MODEL }).await;
     }
 }
 
@@ -92,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
         () = work => {}
-        () = translate(&pool, model) => {}
+        () = work_with_model(&pool, model) => {}
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate.recv() => {}
     }

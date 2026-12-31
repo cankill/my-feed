@@ -192,6 +192,9 @@ async fn save_details(pool: &PgPool, id: i64, details: Option<Details>) -> sqlx:
             sqlx::query(
                 "UPDATE posts SET
                      text = $2, links = $3, layout = $4, details_at = now(),
+                     -- «Вложение» без текста оказалось статьёй: теперь её видно целиком.
+                     media = CASE WHEN media = 'other' AND text = '' AND $2 <> ''
+                                  THEN NULL ELSE media END,
                      -- Автор исправил пост: метки надо пересчитать.
                      enriched_at = CASE WHEN text = $2 AND links = $3 THEN enriched_at END
                  WHERE id = $1",

@@ -84,21 +84,8 @@ pub async fn translate_batch(pool: &PgPool, model: &Omlx) -> anyhow::Result<usiz
     .bind(BATCH)
     .fetch_all(pool)
     .await?;
-    if new.is_empty() {
-        return Ok(0);
-    }
-    // Модель занимает много памяти. Если до нас её никто не загрузил, после себя выгружаем.
-    let was_loaded = model.loaded().await?;
-    let result = translate_all(pool, model, &new).await;
-    if !was_loaded && let Err(e) = model.unload().await {
-        tracing::warn!("модель осталась в памяти: {e:#}");
-    }
-    result
-}
-
-async fn translate_all(pool: &PgPool, model: &Omlx, new: &[New]) -> anyhow::Result<usize> {
     let mut done = 0;
-    for post in new {
+    for post in &new {
         let translation = translate(model, &post.text, &post.layout.0).await?;
         if translation.is_none() {
             tracing::warn!(post = post.id, "перевод не получился");
@@ -190,52 +177,22 @@ fn is_russian(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use axum::extract::{Request, State};
-    use axum::{Json as Body, Router};
     use serde_json::{Value, json};
 
     use super::*;
     use crate::enrich::enrich_batch;
+    use crate::omlx::fake;
 
-    type Log = Arc<Mutex<Vec<String>>>;
-
-    /// Подставная oMLX: отвечает по словарю и запоминает обращения.
-    async fn fake(loaded: bool) -> (Omlx, Log) {
-        async fn handle(State((loaded, log)): State<(bool, Log)>, request: Request) -> Body<Value> {
-            let path = request.uri().path().to_owned();
-            assert_eq!(request.headers()["authorization"], "Bearer key");
-            if path.ends_with("/status") {
-                return Body(json!({"models": [{"id": "m", "loaded": loaded}]}));
+    fn answer(text: &str) -> String {
+        match text {
+            "<x0>Rust</x0> compiler is now twice as fast on large projects" => {
+                "Компилятор <x0>Rust</x0> стал вдвое быстрее на больших проектах".into()
             }
-            log.lock().unwrap().push(path.clone());
-            if path.ends_with("/unload") {
-                return Body(json!({"status": "ok"}));
-            }
-            let body = axum::body::to_bytes(request.into_body(), 1 << 20)
-                .await
-                .unwrap();
-            let body: Value = serde_json::from_slice(&body).unwrap();
-            let answer = match body["messages"][1]["content"].as_str().unwrap() {
-                "<x0>Rust</x0> compiler is now twice as fast on large projects" => {
-                    "Компилятор <x0>Rust</x0> стал вдвое быстрее на больших проектах"
-                }
-                "Release notes" => "Что нового",
-                // Метку модель теряет, поэтому перевод останется без разметки.
-                text if text.contains("Kernel") => "Вышло новое ядро",
-                text => text,
-            };
-            Body(json!({"choices": [{"finish_reason": "stop", "message": {"content": answer}}]}))
+            "Release notes" => "Что нового".into(),
+            // Метку модель теряет, поэтому перевод останется без разметки.
+            text if text.contains("Kernel") => "Вышло новое ядро".into(),
+            text => text.into(),
         }
-        let log = Log::default();
-        let app = Router::new()
-            .fallback(handle)
-            .with_state((loaded, log.clone()));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(axum::serve(listener, app).into_future());
-        (Omlx::new(base, "key".into(), "m".into()).unwrap(), log)
     }
 
     async fn add(pool: &PgPool, text: &str, layout: Value) -> i64 {
@@ -287,8 +244,9 @@ mod tests {
         let russian = add(&pool, "Вышел новый компилятор Rust и Cargo", json!({})).await;
         enrich_batch(&pool).await.unwrap();
 
-        let (model, log) = fake(false).await;
+        let (model, log) = fake(false, answer).await;
         assert_eq!(translate_batch(&pool, &model).await.unwrap(), 2);
+        model.release().await.unwrap();
         assert!(log.lock().unwrap().last().unwrap().ends_with("/unload"));
         let page = feed(&pool).await;
         assert_eq!(
@@ -308,6 +266,7 @@ mod tests {
         // Всё переведено: модель больше не трогаем, даже после неудачи.
         log.lock().unwrap().clear();
         assert_eq!(translate_batch(&pool, &model).await.unwrap(), 0);
+        model.release().await.unwrap();
         assert!(log.lock().unwrap().is_empty());
 
         // Автор исправил пост: старый перевод не показываем, делаем новый.
@@ -317,8 +276,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(of(&feed(&pool).await, kernel), Value::Null);
-        let (model, log) = fake(true).await;
+        let (model, log) = fake(true, answer).await;
         assert_eq!(translate_batch(&pool, &model).await.unwrap(), 1);
+        model.release().await.unwrap();
         assert!(!of(&feed(&pool).await, kernel).is_null());
         let log = log.lock().unwrap();
         assert!(

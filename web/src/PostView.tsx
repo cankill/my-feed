@@ -42,7 +42,7 @@ const dateFormat = new Intl.DateTimeFormat('ru', {
 })
 
 export function PostView({ post }: { post: Post }) {
-  const { text_first, preview, buttons } = post.layout
+  const { text_first, preview, buttons, files = [] } = post.layout
   const [translated, setTranslated] = useState(false)
   const translation = translated ? post.translation : undefined
   // В посте со ссылкой единственная картинка — это её превью.
@@ -58,7 +58,16 @@ export function PostView({ post }: { post: Post }) {
       <AdLabel signs={post.ad_signs} />
       {text_first && text}
       {pictures.length > 0 && <Pictures pictures={pictures} url={post.url} />}
-      {post.media && pictures.length === 0 && (
+      {files.length > 0 && (
+        <ul className="files">
+          {files.map((name, i) => (
+            <li key={i}>
+              <Link url={post.url}>{name}</Link>
+            </li>
+          ))}
+        </ul>
+      )}
+      {post.media && pictures.length === 0 && files.length === 0 && (
         <p className="media">
           {mediaNames[post.media]}
           {post.media_count > 1 && ` × ${post.media_count}`}

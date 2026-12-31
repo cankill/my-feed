@@ -40,6 +40,8 @@ export interface Layout {
   preview?: Preview
   buttons?: { text: string; url: string }[][]
   text_first?: boolean
+  /** Названия приложенных файлов и песен. */
+  files?: string[]
 }
 
 export interface Picture {

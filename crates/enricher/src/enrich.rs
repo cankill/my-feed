@@ -6,6 +6,7 @@ use sqlx::PgPool;
 
 use crate::ads;
 use crate::digest::is_digest;
+use crate::same::STORIES_LOCK;
 use crate::stories::{self, Doc, WINDOW};
 use crate::translate::is_foreign;
 
@@ -42,6 +43,7 @@ struct Row {
 /// Обрабатывает одну порцию. `posts == 0` значит, что новых постов нет.
 pub async fn enrich_batch(pool: &PgPool) -> sqlx::Result<Report> {
     let mut tx = pool.begin().await?;
+    sqlx::query(STORIES_LOCK).execute(&mut *tx).await?;
     // FOR UPDATE: пока считаем, сборщик не допишет подпись к альбому незаметно для нас.
     let new: Vec<New> = sqlx::query_as(
         "SELECT p.id, p.channel_id, c.username, p.posted_at, p.text, p.links
@@ -105,7 +107,7 @@ pub async fn enrich_batch(pool: &PgPool) -> sqlx::Result<Report> {
             "UPDATE posts SET ad_signs = $2, -- Дайджест похож на посты, которые пересказывает. Вместе с ним они бы тоже
                  -- ушли в мусорку, поэтому с другими новостями его не связываем.
                  story_id = CASE WHEN NOT $5 THEN COALESCE(story_id, $3) END,
-                 foreign_text = $4, enriched_at = now()
+                 foreign_text = $4, enriched_at = now(), compared_at = NULL
              WHERE id = $1",
         )
         .bind(post.id)

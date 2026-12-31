@@ -124,6 +124,17 @@ nav button[aria-current] {
   font-size: 14px;
 }
 
+.files {
+  margin-top: 8px;
+  padding: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+
+.files li::before {
+  content: '📎 ';
+}
+
 .ad {
   margin-top: 8px;
   color: var(--trash);

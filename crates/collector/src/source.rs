@@ -86,6 +86,9 @@ pub struct Layout {
     pub buttons: Vec<Vec<Button>>,
     /// Текст над картинками, а не под ними.
     pub text_first: bool,
+    /// Названия приложенных файлов и песен.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,3 +1,4 @@
+mod rich;
 mod session;
 mod source;
 mod sync;

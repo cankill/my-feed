@@ -19,6 +19,11 @@ const MIN_WORDS: usize = 8;
 const MIN_WORDS_IDENTICAL: usize = 4;
 /// Строка из стольких постов одного канала — подпись канала, а не новость.
 const FOOTER_REPEATS: usize = 3;
+/// С этой доли общих слов два поста стоит сравнить внимательнее.
+const NEAR: f64 = 0.12;
+/// Сколько похожих постов сравнивать с одним.
+const MAX_NEAR: usize = 5;
+const MIN_WORDS_NEAR: usize = 4;
 
 pub struct Doc {
     pub id: i64,
@@ -125,6 +130,43 @@ pub fn link(docs: &[Doc]) -> HashMap<i64, i64> {
         }
     }
     links
+}
+
+/// Похожие посты других каналов, самые близкие первыми: для каждого незакреплённого поста —
+/// номера в `docs`. Долю общих слов считаем от более короткого поста, иначе краткий пересказ
+/// не похож на подробную новость. Каждая пара встречается один раз.
+pub fn nearest(docs: &[Doc]) -> Vec<(usize, Vec<usize>)> {
+    let words = to_words(docs);
+    let weights = weights(&words);
+    let weight = |stem: &String| weights[stem.as_str()].powi(2);
+    let sizes: Vec<f64> = words
+        .iter()
+        .map(|w| w.unique.iter().map(weight).sum())
+        .collect();
+    let near = |i: usize| {
+        let mut found: Vec<(usize, f64)> = (0..docs.len())
+            .filter(|&j| j < i || docs[j].settled)
+            .filter(|&j| docs[j].channel_id != docs[i].channel_id)
+            .filter(|&j| (docs[i].posted_at - docs[j].posted_at).abs() <= WINDOW)
+            .filter(|&j| words[i].unique.len().min(words[j].unique.len()) >= MIN_WORDS_NEAR)
+            .map(|j| {
+                let shared: f64 = words[i]
+                    .unique
+                    .intersection(&words[j].unique)
+                    .map(weight)
+                    .sum();
+                (j, shared / sizes[i].min(sizes[j]))
+            })
+            .filter(|&(_, score)| score >= NEAR)
+            .collect();
+        found.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        found.truncate(MAX_NEAR);
+        found.into_iter().map(|(j, _)| j).collect()
+    };
+    (0..docs.len())
+        .filter(|&i| !docs[i].settled)
+        .map(|i| (i, near(i)))
+        .collect()
 }
 
 fn to_words(docs: &[Doc]) -> Vec<Words> {
