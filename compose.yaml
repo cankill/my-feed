@@ -29,6 +29,7 @@ services:
       POLL_MINUTES: ${POLL_MINUTES:-10}
       # Служебный канал телефона: его сообщения в ленту не попадают.
       CHANNEL_ID: ${CHANNEL_ID:-}
+      MARK_READ: ${MARK_READ:-}
     volumes: [session:/data]
     depends_on: { db: { condition: service_healthy } }
     restart: unless-stopped

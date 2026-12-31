@@ -83,16 +83,19 @@ async fn run() -> anyhow::Result<()> {
         pause: Duration::from_secs(1),
         details_pause: Duration::from_millis(300),
         service_channel,
+        mark_read: optional_env("MARK_READ").is_some_and(|v| v.trim() == "1"),
     };
     let work = async {
         loop {
             let mut delay = interval;
             match sync_once(&pool, &telegram, &limits).await {
                 Ok(r) => tracing::info!(
-                    "каналов: {}, новых постов: {}, оформлено: {}, с ошибкой: {}",
+                    "каналов: {}, новых постов: {}, оформлено: {}, не прочитано в Telegram: {}, отмечено каналов: {}, с ошибкой: {}",
                     r.channels,
                     r.posts,
                     r.details,
+                    r.unread,
+                    r.marked,
                     r.failed
                 ),
                 Err(SourceError::Wait(wait)) => {

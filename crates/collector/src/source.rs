@@ -14,6 +14,8 @@ pub struct Channel {
     pub latest_message_id: i32,
     /// Сколько сообщений в канале ещё не прочитано в самом Telegram.
     pub unread: usize,
+    /// До какого сообщения канал прочитан в самом Telegram.
+    pub read_until: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,4 +141,11 @@ pub trait Source {
         message_id: i32,
         grouped_id: Option<i64>,
     ) -> impl Future<Output = Result<Option<Details>, SourceError>> + Send;
+
+    /// Отмечает прочитанным в Telegram всё до сообщения `until` включительно.
+    fn mark_read(
+        &self,
+        channel_id: i64,
+        until: i32,
+    ) -> impl Future<Output = Result<(), SourceError>> + Send;
 }

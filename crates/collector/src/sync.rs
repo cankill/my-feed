@@ -20,6 +20,8 @@ pub struct Limits {
     pub details_pause: Duration,
     /// Через этот канал телефон получает ленту: его не читаем и не показываем.
     pub service_channel: Option<i64>,
+    /// Отмечать разобранные посты прочитанными в самом Telegram.
+    pub mark_read: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -28,6 +30,10 @@ pub struct Report {
     pub posts: usize,
     /// Скольким постам загрузили оформление.
     pub details: usize,
+    /// Сколько сообщений было не прочитано в Telegram к началу обхода.
+    pub unread: usize,
+    /// В скольких каналах сдвинули отметку о прочтении.
+    pub marked: usize,
     pub failed: usize,
 }
 
@@ -50,6 +56,7 @@ pub async fn sync_once(
     }
     let mut report = Report {
         channels: channels.len(),
+        unread: channels.iter().map(|c| c.unread).sum(),
         ..Report::default()
     };
 
@@ -75,9 +82,57 @@ pub async fn sync_once(
         }
         tokio::time::sleep(limits.pause).await;
     }
+    if limits.mark_read {
+        report.marked = mark_read(pool, source, &channels, limits).await?;
+    }
     let ids: Vec<i64> = channels.iter().map(|c| c.id).collect();
     report.details = fill_details(pool, source, &ids, limits.details_pause).await?;
     Ok(report)
+}
+
+/// Telegram отмечает канал прочитанным только целиком до какого-то сообщения. Поэтому
+/// останавливаемся перед самым старым неразобранным постом: он останется непрочитанным.
+async fn mark_read(
+    pool: &PgPool,
+    source: &impl Source,
+    channels: &[Channel],
+    limits: &Limits,
+) -> Result<usize, SourceError> {
+    let mut marked = 0;
+    for channel in channels {
+        // Если непрочитанных больше предела, часть из них мы не собирали и разобрать их нельзя.
+        if channel.unread == 0 || channel.unread > limits.first_time_max {
+            continue;
+        }
+        let until: i32 = sqlx::query_scalar(
+            "SELECT LEAST(c.last_message_id,
+                          (SELECT min(p.message_id) - 1 FROM posts p
+                           WHERE p.channel_id = c.id AND p.message_id > $2
+                             AND NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
+                                             WHERE m.story = p.story)))
+             FROM channels c WHERE c.id = $1",
+        )
+        .bind(channel.id)
+        .bind(channel.read_until)
+        .fetch_one(pool)
+        .await
+        .map_err(db)?;
+        if until <= channel.read_until {
+            continue;
+        }
+        match source.mark_read(channel.id, until).await {
+            Ok(()) => marked += 1,
+            Err(SourceError::Other(e)) => {
+                tracing::warn!(
+                    channel = channel.title,
+                    "отметка о прочтении не прошла: {e:#}"
+                );
+            }
+            Err(stop) => return Err(stop),
+        }
+        tokio::time::sleep(limits.pause).await;
+    }
+    Ok(marked)
 }
 
 /// После стольких неудач подряд ждём следующего обхода: скорее всего, пропала связь.
@@ -251,6 +306,7 @@ mod tests {
         pause: Duration::ZERO,
         details_pause: Duration::ZERO,
         service_channel: None,
+        mark_read: true,
     };
 
     #[sqlx::test(migrator = "feed_core::MIGRATOR")]
@@ -285,6 +341,7 @@ mod tests {
         flood: HashSet<i64>,
         details: HashMap<i32, Details>,
         reads: Mutex<Vec<i64>>,
+        marks: Mutex<Vec<(i64, i32)>>,
     }
 
     impl Fake {
@@ -296,6 +353,7 @@ mod tests {
                 username: None,
                 latest_message_id: posts.last().map_or(0, |(_, p)| p.message_id),
                 unread: 0,
+                read_until: 0,
             });
             self.posts.extend(posts);
             self
@@ -343,6 +401,11 @@ mod tests {
             _grouped_id: Option<i64>,
         ) -> Result<Option<Details>, SourceError> {
             Ok(self.details.get(&message_id).cloned())
+        }
+
+        async fn mark_read(&self, channel_id: i64, until: i32) -> Result<(), SourceError> {
+            self.marks.lock().unwrap().push((channel_id, until));
+            Ok(())
         }
     }
 
@@ -404,6 +467,63 @@ mod tests {
         source.channels[2].unread = 100;
         sync_once(&pool, &source, &LIMITS).await.unwrap();
         assert_eq!(message_ids(&pool).await, [7, 8, 9, 8, 9, 6, 7, 8, 9]);
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn sorted_posts_become_read_in_telegram(pool: PgPool) {
+        let mut source = Fake::default().channel(
+            1,
+            [
+                post(5),
+                post(6),
+                photo(7, 70, ""),
+                photo(8, 70, ""),
+                post(10),
+            ],
+        );
+        source.channels[0].read_until = 5;
+        source.channels[0].unread = 4;
+        let limits = Limits {
+            first_time: 5,
+            first_time_max: 5,
+            ..LIMITS
+        };
+        let swipe = async |message_id: i32| {
+            sqlx::query(
+                "INSERT INTO swipes (post_id, verdict) SELECT id, 'read' FROM posts WHERE message_id = $1",
+            )
+            .bind(message_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        };
+        let pass = async |source: &Fake, limits: &Limits| {
+            sync_once(&pool, source, limits).await.unwrap();
+            std::mem::take(&mut *source.marks.lock().unwrap())
+        };
+
+        // Ничего не разобрано. Пятый пост прочитан в самом Telegram и не мешает.
+        assert_eq!(pass(&source, &limits).await, []);
+        // Разобран свежий пост, а старые ждут: отметка их не перепрыгивает.
+        swipe(10).await;
+        assert_eq!(pass(&source, &limits).await, []);
+        swipe(6).await;
+        assert_eq!(pass(&source, &limits).await, [(1, 6)]);
+        source.channels[0].read_until = 6;
+        // Альбом закрывается целиком, вместе со всем, что разобрано после него.
+        swipe(7).await;
+        let off = Limits {
+            mark_read: false,
+            ..limits
+        };
+        assert_eq!(pass(&source, &off).await, []);
+        source.channels[0].unread = 6;
+        assert_eq!(pass(&source, &limits).await, [], "собрано не всё");
+        source.channels[0].unread = 3;
+        assert_eq!(pass(&source, &limits).await, [(1, 10)]);
+        source.channels[0].read_until = 10;
+        source.channels[0].unread = 0;
+        assert_eq!(pass(&source, &limits).await, []);
     }
 
     #[sqlx::test(migrator = "feed_core::MIGRATOR")]

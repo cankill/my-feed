@@ -1,5 +1,5 @@
-//! Чтение каналов через `grammers`. Здесь нет ни одного вызова, который что-то
-//! публикует или меняет в аккаунте, даже отметок о прочтении.
+//! Чтение каналов через `grammers`. Единственный вызов, который что-то меняет
+//! в аккаунте, — отметка о прочтении (`mark_read`), и то если она включена.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -88,6 +88,10 @@ impl Source for Telegram {
                 continue;
             };
             let id = channel.raw.id;
+            let (unread, read_until) = match &dialog.raw {
+                tl::enums::Dialog::Dialog(d) => (d.unread_count, d.read_inbox_max_id),
+                _ => (0, 0),
+            };
             refs.insert(id, dialog.peer_ref());
             found.push(Channel {
                 id,
@@ -97,10 +101,8 @@ impl Source for Telegram {
                     .or_else(|| channel.usernames().first().copied())
                     .map(str::to_owned),
                 latest_message_id: dialog.last_message.as_ref().map_or(0, Message::id),
-                unread: match &dialog.raw {
-                    tl::enums::Dialog::Dialog(d) => d.unread_count.try_into().unwrap_or(0),
-                    _ => 0,
-                },
+                unread: unread.try_into().unwrap_or(0),
+                read_until,
             });
         }
         *self.refs.lock().unwrap() = refs;
@@ -179,6 +181,15 @@ impl Source for Telegram {
             }
         }
         Ok(Some(details))
+    }
+
+    async fn mark_read(&self, channel_id: i64, until: i32) -> Result<(), SourceError> {
+        let request = tl::functions::channels::ReadHistory {
+            channel: self.peer(channel_id)?.into(),
+            max_id: until,
+        };
+        self.client.invoke(&request).await.map_err(convert)?;
+        Ok(())
     }
 }
 
