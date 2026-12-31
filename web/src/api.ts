@@ -65,7 +65,7 @@ export interface Post {
   text: string
   media: Media | null
   media_count: number
-  reason: Reason | null
+  reason: Reason | 'digest' | null
   ad_signs: AdSign[]
   layout: Layout
   pictures: Picture[]
@@ -81,11 +81,12 @@ export interface FeedPage {
   remaining: number
 }
 
-export const reasons: Record<Reason, string> = {
+export const reasons: Record<Reason | 'digest', string> = {
   ad: 'Реклама',
   exclude: 'Исключить',
   off_topic: 'Не моя тема',
   seen: 'Уже видел',
+  digest: 'Дайджест',
 }
 
 /** Ключ или код не подошли: нужно войти заново. */

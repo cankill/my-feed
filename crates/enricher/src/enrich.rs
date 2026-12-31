@@ -1,10 +1,11 @@
-//! Обработка новых постов: связь с уже известными новостями и реклама, которая сразу
-//! уходит в мусорку.
+//! Обработка новых постов: связь с уже известными новостями, а также реклама и дайджесты,
+//! которые сразу уходят в мусорку.
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 use crate::ads;
+use crate::digest::is_digest;
 use crate::stories::{self, Doc, WINDOW};
 use crate::translate::is_foreign;
 
@@ -14,12 +15,15 @@ const BATCH: i64 = 500;
 pub struct Report {
     pub posts: usize,
     pub ads: usize,
+    pub digests: usize,
     pub repeats: usize,
 }
 
 #[derive(sqlx::FromRow)]
 struct New {
     id: i64,
+    channel_id: i64,
+    username: Option<String>,
     posted_at: DateTime<Utc>,
     text: String,
     links: Vec<String>,
@@ -40,8 +44,9 @@ pub async fn enrich_batch(pool: &PgPool) -> sqlx::Result<Report> {
     let mut tx = pool.begin().await?;
     // FOR UPDATE: пока считаем, сборщик не допишет подпись к альбому незаметно для нас.
     let new: Vec<New> = sqlx::query_as(
-        "SELECT id, posted_at, text, links FROM posts
-         WHERE enriched_at IS NULL ORDER BY posted_at, id LIMIT $1 FOR UPDATE",
+        "SELECT p.id, p.channel_id, c.username, p.posted_at, p.text, p.links
+         FROM posts p JOIN channels c ON c.id = p.channel_id
+         WHERE p.enriched_at IS NULL ORDER BY p.posted_at, p.id LIMIT $1 FOR UPDATE OF p",
     )
     .bind(BATCH)
     .fetch_all(&mut *tx)
@@ -83,11 +88,23 @@ pub async fn enrich_batch(pool: &PgPool) -> sqlx::Result<Report> {
         repeats: links.len(),
         ..Report::default()
     };
+    let mut digests = Vec::new();
     for post in &new {
+        let digest = is_digest(
+            &post.text,
+            &post.links,
+            post.channel_id,
+            post.username.as_deref(),
+        );
+        if digest {
+            digests.push(post.id);
+        }
         let signs = ads::signs(&post.text, &post.links);
         report.ads += usize::from(!signs.is_empty());
         sqlx::query(
-            "UPDATE posts SET ad_signs = $2, story_id = COALESCE(story_id, $3),
+            "UPDATE posts SET ad_signs = $2, -- Дайджест похож на посты, которые пересказывает. Вместе с ним они бы тоже
+                 -- ушли в мусорку, поэтому с другими новостями его не связываем.
+                 story_id = CASE WHEN NOT $5 THEN COALESCE(story_id, $3) END,
                  foreign_text = $4, enriched_at = now()
              WHERE id = $1",
         )
@@ -95,20 +112,24 @@ pub async fn enrich_batch(pool: &PgPool) -> sqlx::Result<Report> {
         .bind(signs)
         .bind(links.get(&post.id))
         .bind(is_foreign(&post.text))
+        .bind(digest)
         .execute(&mut *tx)
         .await?;
     }
+    report.digests = digests.len();
     // Решение человека важнее: разобранные и возвращённые им новости не трогаем.
     sqlx::query(
         "INSERT INTO swipes (post_id, verdict, reason, auto)
-         SELECT DISTINCT ON (p.story) p.id, 'trash', 'ad', true
+         SELECT DISTINCT ON (p.story) p.id, 'trash',
+                CASE WHEN p.ad_signs <> '{}' THEN 'ad' ELSE 'digest' END, true
          FROM posts p
-         WHERE p.id = ANY($1) AND p.ad_signs <> '{}'
+         WHERE p.id = ANY($1) AND (p.ad_signs <> '{}' OR p.id = ANY($2))
            AND NOT EXISTS (SELECT 1 FROM posts m LEFT JOIN swipes s ON s.post_id = m.id
                            WHERE m.story = p.story AND (m.returned OR s.post_id IS NOT NULL))
          ORDER BY p.story, p.posted_at, p.id",
     )
     .bind(&ids)
+    .bind(&digests)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -157,6 +178,7 @@ mod tests {
             Report {
                 posts: 2,
                 ads: 1,
+                digests: 0,
                 repeats: 0
             }
         );
@@ -166,6 +188,32 @@ mod tests {
         assert_eq!(enrich_batch(&pool).await.unwrap().repeats, 1);
         assert_eq!(story(&pool, repeat).await, first);
         assert_eq!(story(&pool, ad).await, ad);
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn digests_go_to_trash_without_the_news_they_retell(pool: PgPool) {
+        let news = add(&pool, 7, 1, NEWS).await;
+        enrich_batch(&pool).await.unwrap();
+        let digest = add(&pool, 7, 2, &format!("{NEWS} t.me/c/7/1 t.me/c/7/3")).await;
+        let other = add(&pool, 8, 3, &format!("{NEWS} t.me/c/7/1 t.me/c/7/3")).await;
+        let report = enrich_batch(&pool).await.unwrap();
+        assert_eq!((report.ads, report.digests), (0, 1));
+        assert_eq!(in_trash(&pool).await, [(digest, true)]);
+        assert_eq!(story(&pool, digest).await, digest);
+        assert_eq!(
+            story(&pool, other).await,
+            news,
+            "чужие ссылки — не дайджест"
+        );
+
+        // Человек вернул: после правки автора второй раз не выбрасываем.
+        feed_core::posts::undo(&pool, digest).await.unwrap();
+        sqlx::query("UPDATE posts SET enriched_at = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        enrich_batch(&pool).await.unwrap();
+        assert_eq!(in_trash(&pool).await, []);
     }
 
     async fn in_trash(pool: &PgPool) -> Vec<(i64, bool)> {
