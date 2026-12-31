@@ -23,6 +23,10 @@ fn app(pool: PgPool, auth: Auth, web_dir: &Path) -> Router {
         .route("/swiped/{verdict}", get(posts::swiped))
         .route("/pictures/{id}", get(posts::picture))
         .route("/posts/{id}/swipe", put(posts::swipe).delete(posts::undo))
+        .route(
+            "/posts/{id}/summary",
+            put(posts::summary_on).delete(posts::summary_off),
+        )
         .layer(middleware::from_fn_with_state(
             Arc::new(auth),
             require_owner,
@@ -236,6 +240,54 @@ mod tests {
         call(&pool, "DELETE", "/api/posts/2/swipe", Value::Null).await;
         let (_, feed) = call(&pool, "GET", "/api/feed", Value::Null).await;
         assert_eq!(ids(&feed["posts"]), [2, 1]);
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn channel_leaves_the_feed_for_summaries_and_comes_back(pool: PgPool) {
+        seed(&pool, 4).await;
+        // Новость 1 есть и в другом канале, его пост 5 вышел позже.
+        sqlx::raw_sql(
+            "INSERT INTO channels (id, title) VALUES (6, 'Другой');
+             INSERT INTO posts (channel_id, message_id, posted_at, text, enriched_at, story_id)
+             VALUES (6, 1, to_timestamp(1800000100), 'Повтор', now(), 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let feed = async || {
+            let (_, feed) = call(&pool, "GET", "/api/feed", Value::Null).await;
+            let posts = ids(&feed["posts"]);
+            assert_eq!(feed["remaining"], posts.len());
+            posts
+        };
+        let send = async |method, path| call(&pool, method, path, Value::Null).await.0;
+        assert_eq!(feed().await, [4, 3, 2, 1]);
+        // Раньше этот пост возвращали в ленту: теперь он уходит вместе с каналом.
+        send("DELETE", "/api/posts/3/swipe").await;
+
+        assert_eq!(
+            send("PUT", "/api/posts/3/summary").await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(feed().await, [5], "новость другого канала осталась");
+        // А этот вернули уже при включённом саммари.
+        send("DELETE", "/api/posts/2/swipe").await;
+        assert_eq!(feed().await, [5, 2]);
+
+        // Посты 1 и 2 пересказаны: после выключения в ленту вернутся только остальные.
+        sqlx::raw_sql(
+            "UPDATE posts SET shown = false;
+             UPDATE channels SET summarized_id = 2 WHERE id = 5",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        send("DELETE", "/api/posts/3/summary").await;
+        assert_eq!(feed().await, [5, 4, 3]);
+        assert_eq!(
+            send("PUT", "/api/posts/99/summary").await,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[sqlx::test(migrator = "feed_core::MIGRATOR")]

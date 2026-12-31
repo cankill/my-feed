@@ -75,7 +75,7 @@ pub async fn translate_batch(pool: &PgPool, model: &Omlx) -> anyhow::Result<usiz
         "SELECT p.id, p.text, p.layout, md5(p.text || p.layout::text) AS source
          FROM posts p JOIN channels c ON c.id = p.channel_id
          WHERE p.foreign_text AND p.enriched_at IS NOT NULL AND p.details_at IS NOT NULL
-           AND NOT c.hidden
+           AND in_feed(p, c)
            AND p.translated_from IS DISTINCT FROM md5(p.text || p.layout::text)
            AND NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
                            WHERE m.story = p.story AND s.verdict = 'trash')

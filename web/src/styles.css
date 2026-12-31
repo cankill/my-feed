@@ -423,6 +423,7 @@ nav button[aria-current] {
   position: sticky;
   bottom: 0;
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin-top: 6px;
   padding: 6px 0;
@@ -438,10 +439,15 @@ nav button[aria-current] {
 }
 
 .item .actions button {
-  flex: 1 1 auto;
+  flex: 1 1 28%;
   margin: 0;
   padding: 0 4px;
-  font-size: 13px;
+  font-size: 14px;
+}
+
+/* Два главных решения в верхнем ряду, остальное под ними. */
+.item .actions button:nth-child(-n + 2) {
+  flex-basis: 40%;
 }
 
 .empty {

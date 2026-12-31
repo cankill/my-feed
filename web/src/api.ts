@@ -61,6 +61,7 @@ export interface Translation {
 
 export interface Post {
   id: number
+  channel_id: number
   channel: string
   url: string
   posted_at: string
@@ -76,6 +77,10 @@ export interface Post {
   story: number
   /** Та же новость в других каналах. */
   copies: { channel: string; url: string }[]
+  /** Это карточка с выжимкой, а не пост автора. */
+  summary: boolean
+  /** Канал сейчас приходит только выжимкой. */
+  summary_only: boolean
 }
 
 export interface FeedPage {
@@ -103,6 +108,8 @@ export interface Backend {
   loadSwiped(verdict: Verdict, after?: number): Promise<Post[]>
   swipe(id: number, verdict: Verdict, reason?: Reason): Promise<unknown>
   undoSwipe(id: number): Promise<unknown>
+  /** Включает или выключает саммари канала, которому принадлежит пост. */
+  setSummaryOnly(id: number, on: boolean): Promise<unknown>
   /** Адрес картинки для `<img>`. `undefined`, если её ещё не прислали. */
   picture(id: number): Promise<string | undefined>
   /** Сообщает, сколько решений ещё не отправлено. */

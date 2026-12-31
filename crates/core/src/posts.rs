@@ -23,6 +23,8 @@ struct Row {
     pictures: Jsonb<Vec<Picture>>,
     translation: Option<serde_json::Value>,
     copies: Jsonb<Vec<CopyRow>>,
+    summary: bool,
+    summary_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +54,7 @@ pub struct Copy {
 #[derive(Serialize)]
 pub struct Post {
     id: i64,
+    channel_id: i64,
     channel: String,
     url: String,
     posted_at: DateTime<Utc>,
@@ -68,6 +71,10 @@ pub struct Post {
     /// Перевод на русский, если пост иностранный и уже переведён.
     translation: Option<serde_json::Value>,
     copies: Vec<Copy>,
+    /// Это карточка с выжимкой, а не пост автора.
+    summary: bool,
+    /// Канал сейчас приходит только выжимкой.
+    summary_only: bool,
 }
 
 impl From<Row> for Post {
@@ -75,6 +82,7 @@ impl From<Row> for Post {
         Self {
             id: row.id,
             url: crate::post_url(row.channel_id, row.username.as_deref(), row.message_id),
+            channel_id: row.channel_id,
             channel: row.title,
             posted_at: row.posted_at,
             text: row.text,
@@ -95,6 +103,8 @@ impl From<Row> for Post {
                     channel: c.title,
                 })
                 .collect(),
+            summary: row.summary,
+            summary_only: row.summary_only,
         }
     }
 }
@@ -116,6 +126,7 @@ macro_rules! select_post {
         concat!(
             "SELECT p.id, p.channel_id, c.title, c.username, p.message_id, p.posted_at, p.text,
                     p.media, p.media_count, p.ad_signs, p.story, p.layout,
+                    p.summary, c.summary_only,
                     CASE WHEN p.translated_from = md5(p.text || p.layout::text)
                          THEN p.translation END AS translation, ",
             $reason,
@@ -145,10 +156,10 @@ pub async fn feed(pool: &PgPool, after: Option<i64>, limit: i64) -> sqlx::Result
     let rows: Vec<Row> = sqlx::query_as(select_post!(
         "NULL",
         "FROM posts p JOIN channels c ON c.id = p.channel_id
-         WHERE NOT EXISTS (SELECT 1 FROM posts e
-                           WHERE e.story = p.story
+         WHERE in_feed(p, c)
+           AND NOT EXISTS (SELECT 1 FROM posts e JOIN channels ec ON ec.id = e.channel_id
+                           WHERE e.story = p.story AND in_feed(e, ec)
                              AND (e.posted_at, e.id) < (p.posted_at, p.id))
-           AND NOT c.hidden
            AND (p.enriched_at IS NOT NULL OR p.collected_at < now() - interval '2 minutes')
            AND NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
                            WHERE m.story = p.story)
@@ -163,7 +174,7 @@ pub async fn feed(pool: &PgPool, after: Option<i64>, limit: i64) -> sqlx::Result
     .await?;
     let remaining = sqlx::query_scalar(
         "SELECT count(DISTINCT p.story) FROM posts p JOIN channels c ON c.id = p.channel_id
-         WHERE NOT c.hidden
+         WHERE in_feed(p, c)
            AND (p.enriched_at IS NOT NULL OR p.collected_at < now() - interval '2 minutes')
            AND NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
                            WHERE m.story = p.story)",
@@ -241,13 +252,13 @@ pub async fn swipe(
 }
 
 /// Возвращает новость в ленту, даже если до склейки разобрали несколько её постов.
-/// Рекламой программа её больше не сочтёт.
+/// Рекламой программа её больше не сочтёт, а в выжимку вместо ленты не уберёт.
 pub async fn undo(pool: &PgPool, id: i64) -> sqlx::Result<()> {
     sqlx::query(
         "WITH story AS (
              SELECT m.id FROM posts p JOIN posts m ON m.story = p.story WHERE p.id = $1
          ), kept AS (
-             UPDATE posts SET returned = true WHERE id IN (SELECT id FROM story)
+             UPDATE posts SET returned = true, shown = true WHERE id IN (SELECT id FROM story)
          )
          DELETE FROM swipes WHERE post_id IN (SELECT id FROM story)",
     )
@@ -255,6 +266,32 @@ pub async fn undo(pool: &PgPool, id: i64) -> sqlx::Result<()> {
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Переводит канал этого поста на выжимки или обратно. Неразобранные посты уходят из ленты
+/// в ближайшую выжимку, а при выключении возвращаются, если их ещё не пересказали.
+///
+/// Возвращает `false`, если такого поста нет.
+pub async fn set_summary_only(pool: &PgPool, id: i64, on: bool) -> sqlx::Result<bool> {
+    let mut tx = pool.begin().await?;
+    // Первая выжимка придёт в следующий срок: до него случайное нажатие можно отменить.
+    let channel: Option<i64> = sqlx::query_scalar(
+        "UPDATE channels SET summary_only = $2,
+                summary_slot = CASE WHEN $2 AND NOT summary_only THEN now() ELSE summary_slot END
+         WHERE id = (SELECT channel_id FROM posts WHERE id = $1) RETURNING id",
+    )
+    .bind(id)
+    .bind(on)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if on {
+        sqlx::query("UPDATE posts SET shown = false WHERE channel_id = $1 AND shown")
+            .bind(channel)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(channel.is_some())
 }
 
 /// Посты с этим решением, последние решения первыми.

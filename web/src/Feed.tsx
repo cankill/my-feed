@@ -8,6 +8,12 @@ import { type Decision, Item } from './Item'
 const AHEAD = 3000
 
 type Decisions = ReadonlyMap<number, Decision>
+/** Каналы, у которых здесь переключили саммари: включено или выключено. */
+type Modes = ReadonlyMap<number, boolean>
+
+/** Пост ждёт выжимки: из ленты он пропал, но место в списке за ним остаётся. */
+const waits = (post: Post, decisions: Decisions, modes: Modes) =>
+  !post.summary && !!modes.get(post.channel_id) && !decisions.has(post.id)
 
 interface Props {
   /** Сколько новостей ещё не разобрано. */
@@ -22,6 +28,7 @@ export function Feed({ remaining, setRemaining, onEnded, onError }: Props) {
   const [posts, setPosts] = useState<Post[]>([])
   const [state, setState] = useState<'more' | 'ended' | 'failed'>('more')
   const [decisions, setDecisions] = useState<Decisions>(new Map())
+  const [modes, setModes] = useState<Modes>(new Map())
   /** Пост, у которого открыты кнопки. */
   const [opened, setOpened] = useState<number>()
   const list = useRef<HTMLElement>(null)
@@ -30,7 +37,7 @@ export function Feed({ remaining, setRemaining, onEnded, onError }: Props) {
   /** Сколько постов уже ушло за верхний край. */
   const passed = useRef(0)
   // Те же значения для обработчиков, которым нельзя пересоздаваться.
-  const now = useRef({ posts, decisions })
+  const now = useRef({ posts, decisions, modes })
   now.current.posts = posts
 
   const change = useCallback((id: number, decision: Decision | undefined) => {
@@ -55,6 +62,36 @@ export function Feed({ remaining, setRemaining, onEnded, onError }: Props) {
     [change, setRemaining, onError],
   )
 
+  /** Меняет режим канала на экране и пересчитывает, сколько новостей осталось. */
+  const switchMode = useCallback(
+    (post: Post, on: boolean, decision: Decision | undefined) => {
+      const count = () => {
+        const { posts, decisions, modes } = now.current
+        return posts.filter((p) => !decisions.has(p.id) && !waits(p, decisions, modes)).length
+      }
+      const before = count()
+      now.current.modes = new Map(now.current.modes).set(post.channel_id, on)
+      setModes(now.current.modes)
+      if (!post.summary) change(post.id, decision)
+      const gone = before - count()
+      setRemaining((n) => Math.max(0, (n ?? 0) - gone))
+    },
+    [change, setRemaining],
+  )
+
+  const setSummaryOnly = useCallback(
+    (post: Post, on: boolean) => {
+      const before = now.current.decisions.get(post.id)
+      const restored = before?.verdict === 'summary' ? before.before : before
+      switchMode(post, on, on ? { verdict: 'summary', before } : restored)
+      backend.setSummaryOnly(post.id, on).catch((error) => {
+        switchMode(post, !on, before)
+        onError(error)
+      })
+    },
+    [switchMode, onError],
+  )
+
   /** Показывает кнопки поста, а у прежнего прячет. */
   const toggle = useCallback((post: Post, card: HTMLElement) => {
     const before = card.getBoundingClientRect().top
@@ -65,11 +102,15 @@ export function Feed({ remaining, setRemaining, onEnded, onError }: Props) {
 
   const undo = useCallback(
     (post: Post) => {
+      if (now.current.decisions.get(post.id)?.verdict === 'summary') {
+        setSummaryOnly(post, false)
+        return
+      }
       change(post.id, undefined)
       setRemaining((n) => (n ?? 0) + 1)
       backend.undoSwipe(post.id).catch(onError)
     },
-    [change, setRemaining, onError],
+    [change, setSummaryOnly, setRemaining, onError],
   )
 
   const load = useCallback(async () => {
@@ -98,8 +139,12 @@ export function Feed({ remaining, setRemaining, onEnded, onError }: Props) {
     for (;;) {
       const post = now.current.posts[passed.current]
       const item = view.children[passed.current]
-      if (!post || !item || item.getBoundingClientRect().bottom > top) break
-      if (!now.current.decisions.has(post.id)) decide(post, 'read')
+      if (!post || !item) break
+      const { decisions, modes } = now.current
+      if (!waits(post, decisions, modes)) {
+        if (item.getBoundingClientRect().bottom > top) break
+        if (!decisions.has(post.id)) decide(post, 'read')
+      }
       passed.current += 1
     }
     const left = view.scrollHeight - view.scrollTop - view.clientHeight
@@ -108,7 +153,7 @@ export function Feed({ remaining, setRemaining, onEnded, onError }: Props) {
     onEnded(state !== 'more' && left < view.clientHeight / 2)
   }, [state, load, decide, onEnded])
 
-  useEffect(check, [check, posts])
+  useEffect(check, [check, posts, modes])
 
   function refresh() {
     if (state === 'ended') cursor.current = undefined
@@ -133,17 +178,23 @@ export function Feed({ remaining, setRemaining, onEnded, onError }: Props) {
   return (
     // Прямые дети списка идут в том же порядке, что и посты: на это опирается check.
       <main className="list feed" ref={list} onScroll={check} tabIndex={-1}>
-        {posts.map((post) => (
-          <Item
-            key={post.id}
-            post={post}
-            decision={decisions.get(post.id)}
-            opened={opened === post.id}
-            onToggle={toggle}
-            onDecide={decide}
-            onUndo={undo}
-          />
-        ))}
+        {posts.map((post) =>
+          waits(post, decisions, modes) ? (
+            <div key={post.id} hidden />
+          ) : (
+            <Item
+              key={post.id}
+              post={post}
+              decision={decisions.get(post.id)}
+              summaryOnly={modes.get(post.channel_id) ?? post.summary_only}
+              opened={opened === post.id}
+              onToggle={toggle}
+              onDecide={decide}
+              onSummaryOnly={setSummaryOnly}
+              onUndo={undo}
+            />
+          ),
+        )}
         {/* Высотой в экран, чтобы и последний пост можно было пролистать. */}
         <div className="empty end">
           {state !== 'more' && (

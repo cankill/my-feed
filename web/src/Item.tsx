@@ -6,17 +6,23 @@ import { PostView } from './PostView'
 import { tick } from './telegram'
 
 export interface Decision {
-  verdict: Verdict
+  /** `summary` — канал поста перевели на саммари. */
+  verdict: Verdict | 'summary'
   reason?: Reason
+  /** Что было решено до перевода на саммари. */
+  before?: Decision
 }
 
 interface Props {
   post: Post
   decision?: Decision
+  /** Приходит ли канал только выжимкой. */
+  summaryOnly: boolean
   /** Показаны ли кнопки. */
   opened: boolean
   onToggle(post: Post, card: HTMLElement): void
   onDecide(post: Post, verdict: Verdict, reason?: Reason): void
+  onSummaryOnly(post: Post, on: boolean): void
   onUndo(post: Post): void
 }
 
@@ -33,7 +39,15 @@ function passed(offset: number, speed: number, direction: number, width: number)
 /** У этих частей поста на касание своё действие. */
 const busy = 'a, button, dialog, .spoiler, .folded'
 
-function Card({ post, decision, opened, onToggle, onDecide }: Omit<Props, 'onUndo'>) {
+function Card({
+  post,
+  decision,
+  summaryOnly,
+  opened,
+  onToggle,
+  onDecide,
+  onSummaryOnly,
+}: Omit<Props, 'onUndo'>) {
   const element = useRef<HTMLElement>(null)
   const gone = useRef(false)
   const [{ x }, spring] = useSpring(() => ({ x: 0, config: { tension: 320, friction: 30 } }))
@@ -93,15 +107,32 @@ function Card({ post, decision, opened, onToggle, onDecide }: Omit<Props, 'onUnd
         <button className="trash" onClick={() => fly('trash')}>
           В мусорку
         </button>
-        <button onClick={() => fly('trash', 'ad')}>Реклама</button>
-        <button
-          title="Больше не показывать посты на эту тему"
-          onClick={() => fly('trash', 'exclude')}
-        >
-          Исключить
-        </button>
         <button className="like" onClick={() => fly('like')}>
           Любимое
+        </button>
+        {!post.summary && (
+          <>
+            <button onClick={() => fly('trash', 'ad')}>Реклама</button>
+            <button
+              title="Больше не показывать посты на эту тему"
+              onClick={() => fly('trash', 'exclude')}
+            >
+              Исключить
+            </button>
+          </>
+        )}
+        <button
+          title={
+            summaryOnly
+              ? undefined
+              : 'Вместо постов этого канала дважды в день будет приходить их краткий пересказ'
+          }
+          onClick={() => {
+            tick()
+            onSummaryOnly(post, !summaryOnly)
+          }}
+        >
+          {summaryOnly ? 'Отключить саммари' : post.summary ? 'Включить саммари' : 'Саммари'}
         </button>
       </div>
     </animated.article>
@@ -117,10 +148,20 @@ function Strip({
 }: Pick<Props, 'post' | 'onDecide' | 'onUndo'> & { decision: Decision }) {
   const element = useRef<HTMLElement>(null)
   // Длинный пост сжался в полоску: без этого лента перескочила бы на несколько постов вперёд.
-  useLayoutEffect(() => element.current?.scrollIntoView({ block: 'nearest' }), [])
+  useLayoutEffect(() => {
+    // Скобки нужны: новые браузеры возвращают отсюда Promise, а React ждёт функцию очистки.
+    element.current?.scrollIntoView({ block: 'nearest' })
+  }, [])
 
   const { verdict, reason } = decision
-  const name = verdict === 'like' ? 'В любимом' : reason ? reasons[reason] : 'В мусорке'
+  const name =
+    verdict === 'summary'
+      ? 'Теперь только саммари'
+      : verdict === 'like'
+        ? 'В любимом'
+        : reason
+          ? reasons[reason]
+          : 'В мусорке'
   const explain = verdict === 'trash' && (!reason || later.includes(reason))
   return (
     <section ref={element} className="strip">

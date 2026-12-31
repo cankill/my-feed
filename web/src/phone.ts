@@ -54,6 +54,8 @@ interface Action {
   /** `null` — отмена. */
   verdict: Verdict | null
   reason?: Reason
+  /** Вместо решения о посте: включить или выключить саммари его канала. */
+  summary?: boolean
 }
 
 interface Pinned {
@@ -75,7 +77,15 @@ function write(name: string, value: unknown) {
 /** Дополняет ленту, которую выложила прежняя версия программы на компьютере. */
 function complete(old: Snapshot | undefined): Snapshot | undefined {
   if (!old) return undefined
-  const posts = (list: Post[] = []) => list.map((p) => ({ ...p, layout: p.layout ?? {}, pictures: p.pictures ?? [] }))
+  const posts = (list: Post[] = []) => list.map((p) => ({
+      ...p,
+      // Номера канала раньше не было. Считаем такой пост отдельным каналом, чтобы не задеть чужие.
+      channel_id: p.channel_id ?? -p.id,
+      layout: p.layout ?? {},
+      pictures: p.pictures ?? [],
+      summary: p.summary ?? false,
+      summary_only: p.summary_only ?? false,
+    }))
   return {
     ...old,
     posts: posts(old.posts),
@@ -288,11 +298,11 @@ async function send() {
   if (unsent.size > 0) sendLater(failed ? RETRY_AFTER : SEND_AFTER)
 }
 
-function decide(id: number, verdict: Verdict | null, reason?: Reason) {
+function decide(id: number, decision: Pick<Action, 'verdict' | 'reason' | 'summary'>) {
   // Время строго растёт, даже если часы телефона перевели назад.
   const at = Math.max(Date.now(), (actions.at(-1)?.at ?? 0) + 1)
   const key = crypto.randomUUID()
-  actions.push({ key, at, id, verdict, reason })
+  actions.push({ key, at, id, ...decision })
   unsent.add(key)
   saveActions()
   sendLater(SEND_AFTER)
@@ -335,16 +345,27 @@ function view() {
   const done = [...like, ...trash, ...read]
   const known = [...posts, ...done]
   const storyOf = new Map(known.map((p) => [p.id, p.story]))
+  const channelOf = new Map(known.map((p) => [p.id, p.channel_id]))
   const latest = new Map<number, Action>()
+  /** Каналы, у которых только что переключили саммари. */
+  const modes = new Map<number, Action>()
   for (const action of actions) {
     const story = storyOf.get(action.id)
-    if (story !== undefined) latest.set(story, action)
+    if (story === undefined) continue
+    if (action.summary === undefined) latest.set(story, action)
+    else modes.set(channelOf.get(action.id)!, action)
+  }
+  /** Пост ушёл в выжимку. Возвращённый в ленту уже после этого остаётся. */
+  const summarized = (p: Post) => {
+    const mode = modes.get(p.channel_id)
+    return !p.summary && !!mode?.summary && mode.at > (latest.get(p.story)?.at ?? 0)
   }
 
   const reopened = done.filter((p) => latest.get(p.story)?.verdict === null)
   const stories = new Map([...reopened, ...posts].map((p) => [p.story, p]))
   const open = [...stories.values()]
-    .filter((p) => !latest.get(p.story)?.verdict)
+    .filter((p) => !latest.get(p.story)?.verdict && !summarized(p))
+    .map((p) => ({ ...p, summary_only: modes.get(p.channel_id)?.summary ?? p.summary_only }))
     .sort((a, b) => Date.parse(b.posted_at) - Date.parse(a.posted_at) || b.id - a.id)
 
   const swiped = (verdict: Verdict) => {
@@ -415,8 +436,9 @@ export const phone: Backend = {
     if (after === undefined) await refreshOrKeep()
     return pageAfter(view().swiped(verdict), after)
   },
-  swipe: async (id, verdict, reason) => decide(id, verdict, reason),
-  undoSwipe: async (id) => decide(id, null),
+  swipe: async (id, verdict, reason) => decide(id, { verdict, reason }),
+  undoSwipe: async (id) => decide(id, { verdict: null }),
+  setSummaryOnly: async (id, summary) => decide(id, { verdict: null, summary }),
   picture,
   onUnsent(listener) {
     listeners.add(listener)

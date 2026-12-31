@@ -102,7 +102,24 @@ pub async fn sync_once(
     }
     let ids: Vec<i64> = channels.iter().map(|c| c.id).collect();
     report.details = fill_details(pool, source, &ids, limits.details_pause).await?;
+    mark_checked(pool, &channels).await.map_err(db)?;
     Ok(report)
+}
+
+/// Разрешает делать выжимки каналов, из которых собрано всё.
+async fn mark_checked(pool: &PgPool, channels: &[Channel]) -> sqlx::Result<()> {
+    let (ids, latest): (Vec<_>, Vec<_>) =
+        channels.iter().map(|c| (c.id, c.latest_message_id)).unzip();
+    sqlx::query(
+        "UPDATE channels c SET checked_at = now()
+         FROM unnest($1::bigint[], $2::int[]) AS n (id, latest)
+         WHERE c.id = n.id AND c.last_message_id >= n.latest",
+    )
+    .bind(ids)
+    .bind(latest)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Собирает сообщения чата. Отметка `checked_at` разрешает делать выжимку: она значит,
@@ -131,11 +148,16 @@ async fn sync_chat(
         last_id = seen;
         tokio::time::sleep(limits.pause).await;
     }
-    sqlx::query("UPDATE channels SET chat = true, checked_at = now() WHERE id = $1")
-        .bind(chat.id)
-        .execute(pool)
-        .await
-        .map_err(db)?;
+    // Новый чат сразу приходит выжимкой. Если её выключили, больше не включаем.
+    sqlx::query(
+        "UPDATE channels SET chat = true, summary_only = summary_only OR NOT chat,
+                checked_at = now()
+         WHERE id = $1",
+    )
+    .bind(chat.id)
+    .execute(pool)
+    .await
+    .map_err(db)?;
     Ok(added)
 }
 
@@ -192,8 +214,10 @@ async fn mark_read(
         }
         let until: i32 = sqlx::query_scalar(
             "SELECT LEAST(c.last_message_id,
-                          (SELECT min(p.message_id) - 1 FROM posts p
+                          -- Пересказанные посты разобраны, когда разобрана их карточка.
+                          (SELECT min(COALESCE(p.summary_from, p.message_id)) - 1 FROM posts p
                            WHERE p.channel_id = c.id AND p.message_id > $2
+                             AND (p.summary OR p.shown OR p.message_id > c.summarized_id)
                              AND NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
                                              WHERE m.story = p.story)))
              FROM channels c WHERE c.id = $1",
@@ -644,6 +668,56 @@ mod tests {
     }
 
     #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn summarized_posts_become_read_with_their_card(pool: PgPool) {
+        let mut source = Fake::default().channel(1, (1..=4).map(post));
+        source.channels[0].unread = 4;
+        let marks = async |source: &Fake| {
+            sync_once(&pool, source, &LIMITS).await.unwrap();
+            std::mem::take(&mut *source.marks.lock().unwrap())
+        };
+        assert_eq!(marks(&source).await, []);
+        // Посты 2 и 3 пересказаны, пост 1 разобран раньше, пост 4 ждёт следующей выжимки.
+        sqlx::raw_sql(
+            "UPDATE channels SET summary_only = true, summarized_id = 3;
+             INSERT INTO posts (channel_id, message_id, posted_at, text, summary, summary_from)
+             VALUES (1, 3, now(), 'Выжимка', true, 2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(marks(&source).await, [(1, 1)], "карточку ещё не прочли");
+        sqlx::query(
+            "INSERT INTO swipes (post_id, verdict) SELECT id, 'read' FROM posts WHERE summary",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(marks(&source).await, [(1, 3)]);
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn summaries_wait_until_all_posts_are_collected(pool: PgPool) {
+        let checked = async || -> bool {
+            sqlx::query_scalar("SELECT checked_at IS NOT NULL FROM channels")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        let source = Fake::default().channel(1, [post(1)]);
+        sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert!(checked().await);
+        sqlx::query("UPDATE channels SET checked_at = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let source = Fake::default().channel(1, (1..=6).map(post));
+        sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert!(!checked().await, "за один обход поместились не все");
+        sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert!(checked().await);
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
     async fn album_is_one_post_even_across_passes(pool: PgPool) {
         let mut messages = vec![post(1), post(2)];
         let source = Fake::default().channel(1, messages.clone());
@@ -739,6 +813,21 @@ mod tests {
         .unwrap();
         assert!(ready);
         assert!(source.marks.lock().unwrap().is_empty());
+
+        // Новый чат приходит выжимкой, а выключенную выжимку сборщик сам не включает.
+        let on = async || -> bool {
+            sqlx::query_scalar("SELECT summary_only FROM channels WHERE id = 2")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+        assert!(on().await);
+        sqlx::query("UPDATE channels SET summary_only = false")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert!(!on().await);
         let posts: i64 = sqlx::query_scalar("SELECT count(*) FROM posts WHERE channel_id = 2")
             .fetch_one(&pool)
             .await

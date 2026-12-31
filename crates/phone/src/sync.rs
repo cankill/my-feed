@@ -42,6 +42,8 @@ struct Action {
     /// `None` — отмена.
     verdict: Option<Verdict>,
     reason: Option<Reason>,
+    /// Вместо решения о посте: включить или выключить саммари его канала.
+    summary: Option<bool>,
 }
 
 pub struct Phone {
@@ -98,15 +100,18 @@ impl Phone {
         let mut added = 0;
         for action in actions.iter().filter(|a| !known.contains(&a.key)) {
             // Сначала само решение, потом отметка: после сбоя повторим, а не потеряем.
-            match action.verdict {
-                Some(verdict) => {
+            match (action.summary, action.verdict) {
+                (Some(on), _) => {
+                    posts::set_summary_only(&self.pool, action.id, on).await?;
+                }
+                (None, Some(verdict)) => {
                     let reason = match verdict {
                         Verdict::Trash => action.reason,
                         Verdict::Like | Verdict::Read => None,
                     };
                     posts::swipe(&self.pool, action.id, verdict, reason).await?;
                 }
-                None => posts::undo(&self.pool, action.id).await?,
+                (None, None) => posts::undo(&self.pool, action.id).await?,
             }
             sqlx::query("INSERT INTO phone_actions (key) VALUES ($1) ON CONFLICT DO NOTHING")
                 .bind(&action.key)
@@ -254,6 +259,18 @@ mod tests {
         assert_eq!(phone.pull().await.unwrap(), 1);
         phone.push().await.unwrap();
         assert_eq!(published(&phone).await["remaining"], 1);
+
+        let summary = json!({"key": "s", "at": 5, "id": 3, "verdict": null, "summary": true});
+        from_phone(&phone, json!([summary])).await;
+        assert_eq!(phone.pull().await.unwrap(), 1);
+        phone.push().await.unwrap();
+        // Пост 3 вернули в ленту раньше, чем включили саммари: он уходит вместе с каналом.
+        let feed = published(&phone).await;
+        assert_eq!(
+            (&feed["remaining"], &feed["posts"]),
+            (&json!(0), &json!([]))
+        );
+        assert_eq!(feed["read"][0]["summary_only"], true);
 
         assert_eq!(fake.sent(), 2, "файлы меняются на месте, чат не засоряется");
     }

@@ -72,6 +72,27 @@ pub async fn undo(State(pool): State<PgPool>, Path(id): Path<i64>) -> Result<Sta
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub async fn summary_on(
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    set_summary_only(&pool, id, true).await
+}
+
+pub async fn summary_off(
+    State(pool): State<PgPool>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    set_summary_only(&pool, id, false).await
+}
+
+async fn set_summary_only(pool: &PgPool, id: i64, on: bool) -> Result<StatusCode, ApiError> {
+    Ok(match posts::set_summary_only(pool, id, on).await? {
+        true => StatusCode::NO_CONTENT,
+        false => StatusCode::NOT_FOUND,
+    })
+}
+
 pub async fn picture(
     State(pool): State<PgPool>,
     Path(id): Path<i64>,

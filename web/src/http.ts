@@ -57,6 +57,7 @@ export const http: Backend = {
     (await request('GET', `/swiped/${verdict}${afterParam(after)}`)).json(),
   swipe: (id, verdict, reason) => request('PUT', `/posts/${id}/swipe`, { verdict, reason }),
   undoSwipe: (id) => request('DELETE', `/posts/${id}/swipe`),
+  setSummaryOnly: (id, on) => request(on ? 'PUT' : 'DELETE', `/posts/${id}/summary`),
   picture,
   onUnsent: () => () => {},
 }

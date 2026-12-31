@@ -1,4 +1,4 @@
-//! Ищет рекламу, дайджесты и повторы, переводит иностранные посты, пересказывает чаты.
+//! Ищет рекламу, дайджесты и повторы, переводит иностранные посты, пересказывает чаты и каналы.
 //! Работает отдельно: если остановится, лента продолжит открываться.
 
 mod ads;
@@ -49,7 +49,7 @@ async fn ask_model(pool: &PgPool, model: &Omlx, schedule: &Schedule) -> anyhow::
     }
     let summaries = summarize_chats(pool, model, schedule, chrono::Utc::now()).await?;
     if summaries > 0 {
-        tracing::info!("выжимки чатов: {summaries}");
+        tracing::info!("выжимки: {summaries}");
     }
     Ok(())
 }

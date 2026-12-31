@@ -48,7 +48,7 @@ pub async fn compare_batch(pool: &PgPool, model: &Omlx) -> anyhow::Result<usize>
     let new: Vec<(i64, DateTime<Utc>)> = sqlx::query_as(
         "SELECT p.id, p.posted_at FROM posts p JOIN channels c ON c.id = p.channel_id
          WHERE p.compared_at IS NULL AND NOT p.summary AND p.enriched_at IS NOT NULL AND p.details_at IS NOT NULL
-           AND NOT c.hidden
+           AND in_feed(p, c)
            AND NOT (p.foreign_text
                     AND p.translated_from IS DISTINCT FROM md5(p.text || p.layout::text))
            AND NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
