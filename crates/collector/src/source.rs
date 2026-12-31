@@ -16,6 +16,25 @@ pub struct Channel {
     pub unread: usize,
     /// До какого сообщения канал прочитан в самом Telegram.
     pub read_until: i32,
+    /// Общий чат: собираем сообщения для выжимки, а не посты.
+    pub chat: bool,
+}
+
+/// Сообщение общего чата.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub message_id: i32,
+    pub author: Option<i64>,
+    pub reply_to: Option<i32>,
+    pub posted_at: DateTime<Utc>,
+    pub text: String,
+}
+
+#[derive(Debug, Default)]
+pub struct ChatBatch {
+    pub messages: Vec<ChatMessage>,
+    /// Последнее просмотренное сообщение, включая служебные и картинки без подписи.
+    pub last_seen_id: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +155,14 @@ pub trait Source {
         after: Option<i32>,
         limit: usize,
     ) -> impl Future<Output = Result<Batch, SourceError>> + Send;
+
+    /// Сообщения чата новее `after`. Без `after` — последние `limit` сообщений.
+    fn messages(
+        &self,
+        chat_id: i64,
+        after: Option<i32>,
+        limit: usize,
+    ) -> impl Future<Output = Result<ChatBatch, SourceError>> + Send;
 
     /// Оформление и картинки поста. `None` — пост удалён.
     fn details(

@@ -165,7 +165,7 @@ async fn translate_line(model: &Omlx, line: Option<&str>) -> anyhow::Result<Opti
 }
 
 /// Модель изредка вставляет китайские слова, которых не было в посте.
-fn has_stray_hieroglyphs(source: &str, translation: &str) -> bool {
+pub fn has_stray_hieroglyphs(source: &str, translation: &str) -> bool {
     let any = |text: &str| text.chars().any(|c| matches!(c, '\u{4e00}'..='\u{9fff}'));
     any(translation) && !any(source)
 }

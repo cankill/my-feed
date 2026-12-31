@@ -43,7 +43,8 @@ fn telegram() -> anyhow::Result<Telegram> {
         .context("TG_API_ID должен быть числом")?;
     let path = optional_env("SESSION_PATH").unwrap_or_else(|| "telegram.session".into());
     let session = EncryptedSession::open(path, &required_env("SESSION_KEY")?)?;
-    Ok(Telegram::connect(session, api_id))
+    let chats = optional_env("CHATS").map_or(Vec::new(), |v| chat_names(&v));
+    Ok(Telegram::connect(session, api_id, chats))
 }
 
 async fn login() -> anyhow::Result<()> {
@@ -51,6 +52,16 @@ async fn login() -> anyhow::Result<()> {
     let id = telegram()?.login(api_hash.trim()).await?;
     println!("Вход выполнен. Впишите в .env: OWNER_ID={id}");
     Ok(())
+}
+
+/// Имена чатов через запятую: `tondev`, `@tondev` или `https://t.me/tondev`.
+fn chat_names(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .filter_map(|name| name.trim().trim_end_matches('/').rsplit(['/', '@']).next())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Боты пишут номер канала с приставкой -100, в базе он хранится без неё.
@@ -81,6 +92,7 @@ async fn run() -> anyhow::Result<()> {
         first_time: 20,
         first_time_max: 1000,
         per_pass: 100,
+        chat_per_pass: 1000,
         pause: Duration::from_secs(1),
         details_pause: Duration::from_millis(300),
         service_channel,
@@ -91,9 +103,10 @@ async fn run() -> anyhow::Result<()> {
             let mut delay = interval;
             match sync_once(&pool, &telegram, &limits).await {
                 Ok(r) => tracing::info!(
-                    "каналов: {}, новых постов: {}, оформлено: {}, не прочитано в Telegram: {}, отмечено каналов: {}, с ошибкой: {}",
+                    "каналов: {}, новых постов: {}, сообщений в чатах: {}, оформлено: {}, не прочитано в Telegram: {}, отмечено каналов: {}, с ошибкой: {}",
                     r.channels,
                     r.posts,
+                    r.messages,
                     r.details,
                     r.unread,
                     r.marked,
@@ -115,5 +128,19 @@ async fn run() -> anyhow::Result<()> {
         result = work => result,
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = terminate.recv() => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chats_are_named_in_any_usual_way() {
+        assert_eq!(
+            chat_names("tondev, @rust_ru,https://t.me/some/ ,"),
+            ["tondev", "rust_ru", "some"]
+        );
+        assert!(chat_names(" ").is_empty());
     }
 }

@@ -47,7 +47,7 @@ pub async fn compare_batch(pool: &PgPool, model: &Omlx) -> anyhow::Result<usize>
     // Иностранный пост сравниваем по переводу, поэтому сначала его ждём.
     let new: Vec<(i64, DateTime<Utc>)> = sqlx::query_as(
         "SELECT p.id, p.posted_at FROM posts p JOIN channels c ON c.id = p.channel_id
-         WHERE p.compared_at IS NULL AND p.enriched_at IS NOT NULL AND p.details_at IS NOT NULL
+         WHERE p.compared_at IS NULL AND NOT p.summary AND p.enriched_at IS NOT NULL AND p.details_at IS NOT NULL
            AND NOT c.hidden
            AND NOT (p.foreign_text
                     AND p.translated_from IS DISTINCT FROM md5(p.text || p.layout::text))
@@ -70,6 +70,7 @@ pub async fn compare_batch(pool: &PgPool, model: &Omlx) -> anyhow::Result<usize>
                      THEN COALESCE(p.translation->>'text', p.text) ELSE p.text END AS text
          FROM posts p JOIN channels c ON c.id = p.channel_id
          WHERE p.posted_at BETWEEN $1 AND $2 AND p.enriched_at IS NOT NULL AND NOT c.hidden
+           AND NOT p.summary
            AND NOT EXISTS (SELECT 1 FROM swipes s JOIN posts m ON m.id = s.post_id
                            WHERE m.story = p.story AND s.auto)
          ORDER BY p.posted_at, p.id",

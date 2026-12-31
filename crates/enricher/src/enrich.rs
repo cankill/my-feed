@@ -48,7 +48,7 @@ pub async fn enrich_batch(pool: &PgPool) -> sqlx::Result<Report> {
     let new: Vec<New> = sqlx::query_as(
         "SELECT p.id, p.channel_id, c.username, p.posted_at, p.text, p.links
          FROM posts p JOIN channels c ON c.id = p.channel_id
-         WHERE p.enriched_at IS NULL ORDER BY p.posted_at, p.id LIMIT $1 FOR UPDATE OF p",
+         WHERE p.enriched_at IS NULL AND NOT p.summary ORDER BY p.posted_at, p.id LIMIT $1 FOR UPDATE OF p",
     )
     .bind(BATCH)
     .fetch_all(&mut *tx)
@@ -63,7 +63,7 @@ pub async fn enrich_batch(pool: &PgPool) -> sqlx::Result<Report> {
                 p.id <> ALL($3) OR p.story_id IS NOT NULL
                     OR EXISTS (SELECT 1 FROM posts c WHERE c.story_id = p.id) AS settled
          FROM posts p
-         WHERE p.posted_at BETWEEN $1 AND $2
+         WHERE p.posted_at BETWEEN $1 AND $2 AND NOT p.summary
            AND (p.enriched_at IS NOT NULL OR p.id = ANY($3))
          ORDER BY p.posted_at, p.id",
     )

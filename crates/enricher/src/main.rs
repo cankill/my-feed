@@ -1,4 +1,4 @@
-//! Ищет рекламу, дайджесты и повторы, переводит иностранные посты.
+//! Ищет рекламу, дайджесты и повторы, переводит иностранные посты, пересказывает чаты.
 //! Работает отдельно: если остановится, лента продолжит открываться.
 
 mod ads;
@@ -8,6 +8,7 @@ mod markup;
 mod omlx;
 mod same;
 mod stories;
+mod summary;
 mod translate;
 
 use std::time::Duration;
@@ -20,6 +21,7 @@ use tracing_subscriber::EnvFilter;
 use crate::enrich::enrich_batch;
 use crate::omlx::Omlx;
 use crate::same::compare_batch;
+use crate::summary::{Schedule, summarize_chats};
 use crate::translate::translate_batch;
 
 const IDLE: Duration = Duration::from_secs(15);
@@ -35,8 +37,8 @@ fn model() -> anyhow::Result<Option<Omlx>> {
     Omlx::new(base, key, model).map(Some)
 }
 
-/// Всё, для чего нужна модель: перевод, а потом поиск повторов, в том числе по переводу.
-async fn ask_model(pool: &PgPool, model: &Omlx) -> anyhow::Result<()> {
+/// Всё, для чего нужна модель. Повторы ищем после перевода: иностранные посты сравниваем по нему.
+async fn ask_model(pool: &PgPool, model: &Omlx, schedule: &Schedule) -> anyhow::Result<()> {
     let translated = translate_batch(pool, model).await?;
     if translated > 0 {
         tracing::info!("переведено: {translated}");
@@ -45,17 +47,23 @@ async fn ask_model(pool: &PgPool, model: &Omlx) -> anyhow::Result<()> {
     if repeats > 0 {
         tracing::info!("та же новость другими словами: {repeats}");
     }
+    let summaries = summarize_chats(pool, model, schedule, chrono::Utc::now()).await?;
+    if summaries > 0 {
+        tracing::info!("выжимки чатов: {summaries}");
+    }
     Ok(())
 }
 
-async fn work_with_model(pool: &PgPool, model: Option<Omlx>) {
+async fn work_with_model(pool: &PgPool, model: Option<Omlx>, schedule: &Schedule) {
     let Some(model) = model else {
-        tracing::info!("перевод и поиск пересказов выключены: не заданы OMLX_KEY и OMLX_MODEL");
+        tracing::info!(
+            "перевод, поиск пересказов и выжимки выключены: не заданы OMLX_KEY и OMLX_MODEL"
+        );
         return std::future::pending().await;
     };
     let mut available = true;
     loop {
-        let result = ask_model(pool, &model).await;
+        let result = ask_model(pool, &model, schedule).await;
         if let Err(e) = model.release().await {
             tracing::warn!("модель осталась в памяти: {e:#}");
         }
@@ -63,7 +71,7 @@ async fn work_with_model(pool: &PgPool, model: Option<Omlx>) {
         if let Err(e) = &result
             && available
         {
-            tracing::warn!("перевод и поиск пересказов подождут: {e:#}");
+            tracing::warn!("перевод, поиск пересказов и выжимки подождут: {e:#}");
         }
         available = result.is_ok();
         tokio::time::sleep(if available { IDLE } else { NO_MODEL }).await;
@@ -79,6 +87,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let model = model()?;
+    let schedule = Schedule::new(
+        &optional_env("SUMMARY_HOURS").unwrap_or_else(|| "13,20".into()),
+        optional_env("TIME_ZONE").unwrap_or_else(|| "Europe/Moscow".into()),
+    )?;
     let pool = feed_core::connect(&required_env("DATABASE_URL")?).await?;
 
     let work = async {
@@ -103,7 +115,7 @@ async fn main() -> anyhow::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
         () = work => {}
-        () = work_with_model(&pool, model) => {}
+        () = work_with_model(&pool, model, &schedule) => {}
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate.recv() => {}
     }

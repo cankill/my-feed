@@ -17,23 +17,26 @@ use grammers_session::types::PeerRef;
 use crate::rich::{Article, article};
 use crate::session::EncryptedSession;
 use crate::source::{
-    Batch, Button, Channel, Details, Entity, Layout, MediaKind, Picture, Post, Preview, Source,
-    SourceError,
+    Batch, Button, Channel, ChatBatch, ChatMessage, Details, Entity, Layout, MediaKind, Picture,
+    Post, Preview, Source, SourceError,
 };
 
 pub struct Telegram {
     client: Client,
+    /// Имена общих чатов, из которых нужны выжимки, без `@`.
+    chats: Vec<String>,
     /// Ссылки с правом доступа к каналам, полученные при последнем обходе подписок.
     refs: Mutex<HashMap<i64, PeerRef>>,
 }
 
 impl Telegram {
-    pub fn connect(session: EncryptedSession, api_id: i32) -> Self {
+    pub fn connect(session: EncryptedSession, api_id: i32, chats: Vec<String>) -> Self {
         let SenderPool { runner, handle, .. } = SenderPool::new(Arc::new(session), api_id);
         let client = Client::new(handle);
         tokio::spawn(runner.run());
         Self {
             client,
+            chats,
             refs: Mutex::default(),
         }
     }
@@ -85,10 +88,24 @@ impl Source for Telegram {
         let mut refs = HashMap::new();
         let mut dialogs = self.client.iter_dialogs();
         while let Some(dialog) = dialogs.next().await.map_err(convert)? {
-            let Peer::Channel(channel) = dialog.peer() else {
-                continue;
+            let (id, title, usernames, chat) = match dialog.peer() {
+                Peer::Channel(c) => {
+                    let names = c.username().into_iter().chain(c.usernames());
+                    (Some(c.raw.id), c.title(), names.collect::<Vec<_>>(), false)
+                }
+                Peer::Group(g) => {
+                    let names = g.username().into_iter().chain(g.usernames());
+                    let title = g.title().unwrap_or_default();
+                    (g.id().bare_id(), title, names.collect(), true)
+                }
+                _ => continue,
             };
-            let id = channel.raw.id;
+            let Some(id) = id else { continue };
+            // Чаты читаем только те, которые назвал владелец.
+            let wanted = |name: &&str| self.chats.iter().any(|c| c.eq_ignore_ascii_case(name));
+            if chat && !usernames.iter().any(wanted) {
+                continue;
+            }
             let (unread, read_until) = match &dialog.raw {
                 tl::enums::Dialog::Dialog(d) => (d.unread_count, d.read_inbox_max_id),
                 _ => (0, 0),
@@ -96,14 +113,12 @@ impl Source for Telegram {
             refs.insert(id, dialog.peer_ref());
             found.push(Channel {
                 id,
-                title: channel.title().to_owned(),
-                username: channel
-                    .username()
-                    .or_else(|| channel.usernames().first().copied())
-                    .map(str::to_owned),
+                title: title.to_owned(),
+                username: usernames.first().map(|&name| name.to_owned()),
                 latest_message_id: dialog.last_message.as_ref().map_or(0, Message::id),
                 unread: unread.try_into().unwrap_or(0),
                 read_until,
+                chat,
             });
         }
         *self.refs.lock().unwrap() = refs;
@@ -128,6 +143,25 @@ impl Source for Telegram {
             batch.posts.extend(to_post(&message));
         }
         batch.posts.sort_by_key(|p| p.message_id);
+        Ok(batch)
+    }
+
+    async fn messages(
+        &self,
+        chat_id: i64,
+        after: Option<i32>,
+        limit: usize,
+    ) -> Result<ChatBatch, SourceError> {
+        let peer = self.peer(chat_id)?;
+        let mut messages = self.client.iter_messages(peer).limit(limit);
+        if let Some(after) = after {
+            messages = messages.offset_id(after).reverse(true);
+        }
+        let mut batch = ChatBatch::default();
+        while let Some(message) = messages.next().await.map_err(convert)? {
+            batch.last_seen_id = batch.last_seen_id.max(Some(message.id()));
+            batch.messages.extend(to_chat_message(&message));
+        }
         Ok(batch)
     }
 
@@ -473,6 +507,21 @@ fn to_post(message: &Message) -> Option<Post> {
         text,
         links: hidden_links(message),
         media,
+    })
+}
+
+/// `None` для служебных сообщений и картинок без подписи: пересказывать в них нечего.
+fn to_chat_message(message: &Message) -> Option<ChatMessage> {
+    let (text, _) = content(message);
+    if message.action().is_some() || text.is_empty() {
+        return None;
+    }
+    Some(ChatMessage {
+        message_id: message.id(),
+        author: message.sender_id().and_then(|id| id.bare_id()),
+        reply_to: message.reply_to_message_id(),
+        posted_at: DateTime::from_timestamp(message.date().as_second(), 0)?,
+        text,
     })
 }
 

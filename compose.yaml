@@ -30,11 +30,12 @@ services:
       # Служебный канал телефона: его сообщения в ленту не попадают.
       CHANNEL_ID: ${CHANNEL_ID:-}
       MARK_READ: ${MARK_READ:-}
+      CHATS: ${CHATS:-}
     volumes: [session:/data]
     depends_on: { db: { condition: service_healthy } }
     restart: unless-stopped
 
-  # Реклама, повторы и перевод. Ключей от Telegram у него нет.
+  # Реклама, повторы, перевод и выжимки чатов. Ключей от Telegram у него нет.
   enricher:
     build: { context: ., target: enricher }
     environment:
@@ -43,6 +44,8 @@ services:
       OMLX_URL: http://host.docker.internal:${OMLX_PORT:-8000}
       OMLX_KEY: ${OMLX_KEY:-}
       OMLX_MODEL: ${OMLX_MODEL:-}
+      SUMMARY_HOURS: ${SUMMARY_HOURS:-}
+      TIME_ZONE: ${TIME_ZONE:-}
     depends_on: { db: { condition: service_healthy } }
     restart: unless-stopped
 

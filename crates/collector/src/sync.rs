@@ -5,7 +5,7 @@ use std::time::Duration;
 use sqlx::PgPool;
 use sqlx::types::Json;
 
-use crate::source::{Batch, Channel, Details, Source, SourceError};
+use crate::source::{Batch, Channel, ChatBatch, Details, Source, SourceError};
 
 pub struct Limits {
     /// Сколько последних постов взять из канала, который видим впервые.
@@ -14,6 +14,8 @@ pub struct Limits {
     pub first_time_max: usize,
     /// Сколько новых постов брать за раз. Остаток заберёт следующий обход.
     pub per_pass: usize,
+    /// То же для сообщений общего чата.
+    pub chat_per_pass: usize,
     /// Пауза между каналами, чтобы не частить запросами.
     pub pause: Duration,
     /// Пауза между постами, когда загружаем оформление и картинки.
@@ -28,6 +30,8 @@ pub struct Limits {
 pub struct Report {
     pub channels: usize,
     pub posts: usize,
+    /// Сколько новых сообщений в чатах, из которых делаем выжимки.
+    pub messages: usize,
     /// Скольким постам загрузили оформление.
     pub details: usize,
     /// Сколько сообщений было не прочитано в Telegram к началу обхода.
@@ -44,7 +48,8 @@ pub async fn sync_once(
     source: &impl Source,
     limits: &Limits,
 ) -> Result<Report, SourceError> {
-    let mut channels = source.channels().await?;
+    let (chats, mut channels): (Vec<_>, Vec<_>) =
+        source.channels().await?.into_iter().partition(|c| c.chat);
     if let Some(id) = limits.service_channel {
         channels.retain(|c| c.id != id);
         // Канал могли успеть собрать до того, как он стал служебным.
@@ -82,12 +87,93 @@ pub async fn sync_once(
         }
         tokio::time::sleep(limits.pause).await;
     }
+    for chat in &chats {
+        match sync_chat(pool, source, chat, limits).await {
+            Ok(added) => report.messages += added,
+            Err(SourceError::Other(e)) => {
+                tracing::warn!(chat = chat.title, "чат пропущен: {e:#}");
+                report.failed += 1;
+            }
+            Err(stop) => return Err(stop),
+        }
+    }
     if limits.mark_read {
         report.marked = mark_read(pool, source, &channels, limits).await?;
     }
     let ids: Vec<i64> = channels.iter().map(|c| c.id).collect();
     report.details = fill_details(pool, source, &ids, limits.details_pause).await?;
     Ok(report)
+}
+
+/// Собирает сообщения чата. Отметка `checked_at` разрешает делать выжимку: она значит,
+/// что к этому времени собрано всё.
+async fn sync_chat(
+    pool: &PgPool,
+    source: &impl Source,
+    chat: &Channel,
+    limits: &Limits,
+) -> Result<usize, SourceError> {
+    let mut last_id = save_channel(pool, chat).await.map_err(db)?;
+    let mut added = 0;
+    while chat.latest_message_id > last_id {
+        let after = (last_id > 0).then_some(last_id);
+        let batch = source
+            .messages(chat.id, after, limits.chat_per_pass)
+            .await?;
+        // Пустой ответ значит, что новые сообщения уже удалены: второй раз их не ищем.
+        let seen = batch.last_seen_id.unwrap_or(chat.latest_message_id);
+        added += save_messages(pool, chat.id, batch, seen)
+            .await
+            .map_err(db)?;
+        if seen <= last_id {
+            break;
+        }
+        last_id = seen;
+        tokio::time::sleep(limits.pause).await;
+    }
+    sqlx::query("UPDATE channels SET chat = true, checked_at = now() WHERE id = $1")
+        .bind(chat.id)
+        .execute(pool)
+        .await
+        .map_err(db)?;
+    Ok(added)
+}
+
+async fn save_messages(
+    pool: &PgPool,
+    chat_id: i64,
+    batch: ChatBatch,
+    seen: i32,
+) -> sqlx::Result<usize> {
+    let mut tx = pool.begin().await?;
+    let mut added = 0;
+    for message in &batch.messages {
+        // Из нового чата берём только последние дни: старое обсуждение уже не новость.
+        added += sqlx::query(
+            "INSERT INTO chat_messages (chat_id, message_id, author, reply_to, posted_at, text)
+             SELECT $1, $2, $3, $4, $5, $6 FROM channels
+             WHERE id = $1 AND (last_message_id > 0 OR $5 > now() - interval '3 days')
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(chat_id)
+        .bind(message.message_id)
+        .bind(message.author)
+        .bind(message.reply_to)
+        .bind(message.posted_at)
+        .bind(&message.text)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as usize;
+    }
+    sqlx::query(
+        "UPDATE channels SET last_message_id = GREATEST(last_message_id, $2) WHERE id = $1",
+    )
+    .bind(chat_id)
+    .bind(seen)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(added)
 }
 
 /// Telegram отмечает канал прочитанным только целиком до какого-то сообщения. Поэтому
@@ -300,12 +386,13 @@ mod tests {
     use chrono::DateTime;
 
     use super::*;
-    use crate::source::{Entity, Layout, MediaKind, Picture, Post};
+    use crate::source::{ChatMessage, Entity, Layout, MediaKind, Picture, Post};
 
     const LIMITS: Limits = Limits {
         first_time: 2,
         first_time_max: 4,
         per_pass: 3,
+        chat_per_pass: 3,
         pause: Duration::ZERO,
         details_pause: Duration::ZERO,
         service_channel: None,
@@ -357,8 +444,15 @@ mod tests {
                 latest_message_id: posts.last().map_or(0, |(_, p)| p.message_id),
                 unread: 0,
                 read_until: 0,
+                chat: false,
             });
             self.posts.extend(posts);
+            self
+        }
+
+        fn chat(mut self, id: i64, messages: impl IntoIterator<Item = Post>) -> Self {
+            self = self.channel(id, messages);
+            self.channels.last_mut().unwrap().chat = true;
             self
         }
     }
@@ -394,6 +488,26 @@ mod tests {
             Ok(Batch {
                 last_seen_id: posts.last().map(|p| p.message_id),
                 posts,
+            })
+        }
+
+        async fn messages(
+            &self,
+            chat_id: i64,
+            after: Option<i32>,
+            limit: usize,
+        ) -> Result<ChatBatch, SourceError> {
+            let batch = self.posts(chat_id, after, limit).await?;
+            let messages = batch.posts.into_iter().map(|p| ChatMessage {
+                message_id: p.message_id,
+                author: Some(1),
+                reply_to: None,
+                posted_at: p.posted_at,
+                text: p.text,
+            });
+            Ok(ChatBatch {
+                messages: messages.collect(),
+                last_seen_id: batch.last_seen_id,
             })
         }
 
@@ -594,6 +708,42 @@ mod tests {
         assert_eq!((rows[0].0.as_str(), rows[0].2), ("Пост 1", 0));
         assert_eq!((rows[1].0.as_str(), rows[1].2), ("Исправленный пост", 2));
         assert_eq!(rows[1].1["entities"][0]["kind"], "bold");
+    }
+
+    #[sqlx::test(migrator = "feed_core::MIGRATOR")]
+    async fn chat_messages_are_kept_apart_from_the_feed(pool: PgPool) {
+        let recent = |id| Post {
+            posted_at: chrono::Utc::now(),
+            ..post(id)
+        };
+        let old = Post {
+            posted_at: chrono::Utc::now() - chrono::TimeDelta::days(5),
+            ..post(1)
+        };
+        let source = Fake::default()
+            .channel(1, [post(1)])
+            .chat(2, [old, recent(2), recent(3)]);
+        let report = sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert_eq!((report.channels, report.posts, report.messages), (1, 1, 2));
+
+        // Дальше догоняем чат до конца, даже если за раз всё не помещается.
+        let source = Fake::default().chat(2, (1..=11).map(recent));
+        let report = sync_once(&pool, &source, &LIMITS).await.unwrap();
+        assert_eq!(report.messages, 8);
+        let ready: bool = sqlx::query_scalar(
+            "SELECT chat AND checked_at IS NOT NULL AND last_message_id = 11
+             FROM channels WHERE id = 2",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(ready);
+        assert!(source.marks.lock().unwrap().is_empty());
+        let posts: i64 = sqlx::query_scalar("SELECT count(*) FROM posts WHERE channel_id = 2")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(posts, 0);
     }
 
     #[sqlx::test(migrator = "feed_core::MIGRATOR")]
