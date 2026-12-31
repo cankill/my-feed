@@ -5,6 +5,7 @@ interface WebApp {
   expand(): void
   isVersionAtLeast(version: string): boolean
   disableVerticalSwipes(): void
+  onEvent(name: 'activated', listener: () => void): void
   openLink(url: string): void
   openTelegramLink(url: string): void
   HapticFeedback: { impactOccurred(style: 'light' | 'medium'): void }
@@ -29,6 +30,14 @@ export function setUp() {
   app.expand()
   // Иначе прокрутка длинного поста вниз сворачивает мини-приложение.
   if (app.isVersionAtLeast('7.7')) app.disableVerticalSwipes()
+}
+
+/** Ленту свернули и открыли снова. */
+export function onReturn(listener: () => void) {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') listener()
+  })
+  app?.onEvent('activated', listener)
 }
 
 export function tick() {
