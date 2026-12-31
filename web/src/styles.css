@@ -66,6 +66,38 @@ a {
   overflow-wrap: anywhere;
 }
 
+.content {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* Лежит поверх списка: когда панель выезжает, посты под ней не сдвигаются. */
+.bar {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  right: 0;
+  left: 0;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+  background: var(--page);
+  transition: transform 0.2s ease-out;
+}
+
+/* С клавиатуры до вкладок можно дойти, и тогда панель появляется сама. */
+.bar:not(.shown, :has(:focus-visible)) {
+  transform: translateY(calc(-100% - env(safe-area-inset-top)));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bar {
+    transition: none;
+  }
+}
+
 nav {
   display: flex;
   gap: 4px;
@@ -157,6 +189,7 @@ nav button[aria-current] {
 .card {
   position: relative;
   touch-action: pan-y;
+  -webkit-tap-highlight-color: transparent;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -385,10 +418,23 @@ nav button[aria-current] {
   font-size: 14px;
 }
 
+/* У длинного поста кнопки держатся у нижнего края экрана, а не в конце текста. */
 .actions {
+  position: sticky;
+  bottom: 0;
   display: flex;
   gap: 6px;
-  margin-top: 12px;
+  margin-top: 6px;
+  padding: 6px 0;
+  background: var(--surface);
+}
+
+.actions:not(.opened, :focus-within) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 
 .item .actions button {
@@ -431,6 +477,11 @@ nav button[aria-current] {
 
 .list > * {
   flex-shrink: 0;
+}
+
+/* Сверху место под панель: здесь она сначала открыта. */
+.list:not(.feed) {
+  padding-top: 72px;
 }
 
 .end {

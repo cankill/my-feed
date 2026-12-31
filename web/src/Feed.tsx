@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { type Dispatch, type SetStateAction, useCallback, useEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import type { Post, Reason, Verdict } from './api'
 import { backend } from './backend'
 import { type Decision, Item } from './Item'
@@ -9,16 +10,20 @@ const AHEAD = 3000
 type Decisions = ReadonlyMap<number, Decision>
 
 interface Props {
-  /** Сколько решений ещё не отправлено. */
-  unsent: number
+  /** Сколько новостей ещё не разобрано. */
+  remaining: number | undefined
+  setRemaining: Dispatch<SetStateAction<number | undefined>>
+  /** Долистали ли до конца ленты. */
+  onEnded(ended: boolean): void
   onError(error: unknown): void
 }
 
-export function Feed({ unsent, onError }: Props) {
+export function Feed({ remaining, setRemaining, onEnded, onError }: Props) {
   const [posts, setPosts] = useState<Post[]>([])
-  const [remaining, setRemaining] = useState<number>()
   const [state, setState] = useState<'more' | 'ended' | 'failed'>('more')
   const [decisions, setDecisions] = useState<Decisions>(new Map())
+  /** Пост, у которого открыты кнопки. */
+  const [opened, setOpened] = useState<number>()
   const list = useRef<HTMLElement>(null)
   const cursor = useRef<number>(undefined)
   const loading = useRef(false)
@@ -47,8 +52,16 @@ export function Feed({ unsent, onError }: Props) {
         onError(error)
       })
     },
-    [change, onError],
+    [change, setRemaining, onError],
   )
+
+  /** Показывает кнопки поста, а у прежнего прячет. */
+  const toggle = useCallback((post: Post, card: HTMLElement) => {
+    const before = card.getBoundingClientRect().top
+    flushSync(() => setOpened((id) => (id === post.id ? undefined : post.id)))
+    // Пост выше стал короче: без поправки текст под пальцем подпрыгнул бы.
+    list.current!.scrollTop += card.getBoundingClientRect().top - before
+  }, [])
 
   const undo = useCallback(
     (post: Post) => {
@@ -56,7 +69,7 @@ export function Feed({ unsent, onError }: Props) {
       setRemaining((n) => (n ?? 0) + 1)
       backend.undoSwipe(post.id).catch(onError)
     },
-    [change, onError],
+    [change, setRemaining, onError],
   )
 
   const load = useCallback(async () => {
@@ -75,7 +88,7 @@ export function Feed({ unsent, onError }: Props) {
     } finally {
       loading.current = false
     }
-  }, [onError])
+  }, [setRemaining, onError])
 
   /** Отмечает прочитанным всё, что пролистали, и догружает ленту. */
   const check = useCallback(() => {
@@ -91,7 +104,9 @@ export function Feed({ unsent, onError }: Props) {
     }
     const left = view.scrollHeight - view.scrollTop - view.clientHeight
     if (state === 'more' && left < AHEAD) void load()
-  }, [state, load, decide])
+    // Последний блок высотой в экран: он виден хотя бы наполовину.
+    onEnded(state !== 'more' && left < view.clientHeight / 2)
+  }, [state, load, decide, onEnded])
 
   useEffect(check, [check, posts])
 
@@ -116,18 +131,15 @@ export function Feed({ unsent, onError }: Props) {
   }, [decide])
 
   return (
-    <>
-      <p className="count">
-        {remaining !== undefined && `Не разобрано: ${remaining}`}
-        {unsent > 0 && ` · ждут отправки: ${unsent}`}
-      </p>
-      {/* Прямые дети списка идут в том же порядке, что и посты: на это опирается check. */}
+    // Прямые дети списка идут в том же порядке, что и посты: на это опирается check.
       <main className="list feed" ref={list} onScroll={check} tabIndex={-1}>
         {posts.map((post) => (
           <Item
             key={post.id}
             post={post}
             decision={decisions.get(post.id)}
+            opened={opened === post.id}
+            onToggle={toggle}
             onDecide={decide}
             onUndo={undo}
           />
@@ -150,6 +162,5 @@ export function Feed({ unsent, onError }: Props) {
           )}
         </div>
       </main>
-    </>
   )
 }

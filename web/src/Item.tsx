@@ -1,6 +1,6 @@
 import { animated, to, useSpring } from '@react-spring/web'
 import { useDrag } from '@use-gesture/react'
-import { memo, useLayoutEffect, useRef } from 'react'
+import { type MouseEvent, memo, useLayoutEffect, useRef } from 'react'
 import { type Post, type Reason, type Verdict, reasons } from './api'
 import { PostView } from './PostView'
 import { tick } from './telegram'
@@ -13,6 +13,9 @@ export interface Decision {
 interface Props {
   post: Post
   decision?: Decision
+  /** Показаны ли кнопки. */
+  opened: boolean
+  onToggle(post: Post, card: HTMLElement): void
   onDecide(post: Post, verdict: Verdict, reason?: Reason): void
   onUndo(post: Post): void
 }
@@ -27,7 +30,10 @@ function passed(offset: number, speed: number, direction: number, width: number)
   return far || flung
 }
 
-function Card({ post, decision, onDecide }: Omit<Props, 'onUndo'>) {
+/** У этих частей поста на касание своё действие. */
+const busy = 'a, button, dialog, .spoiler, .folded'
+
+function Card({ post, decision, opened, onToggle, onDecide }: Omit<Props, 'onUndo'>) {
   const element = useRef<HTMLElement>(null)
   const gone = useRef(false)
   const [{ x }, spring] = useSpring(() => ({ x: 0, config: { tension: 320, friction: 30 } }))
@@ -60,9 +66,15 @@ function Card({ post, decision, onDecide }: Omit<Props, 'onUndo'>) {
     { axis: 'x', filterTaps: true },
   )
 
+  function onClick(event: MouseEvent<HTMLElement>) {
+    if ((event.target as Element).closest(busy)) return
+    onToggle(post, event.currentTarget)
+  }
+
   return (
     <animated.article
       {...bind()}
+      onClick={onClick}
       ref={element}
       className={decision ? 'item card seen' : 'item card'}
       style={{ x }}
@@ -76,7 +88,8 @@ function Card({ post, decision, onDecide }: Omit<Props, 'onUndo'>) {
         </animated.span>
       </div>
       <PostView post={post} />
-      <div className="actions">
+      {/* Спрятанные кнопки остаются доступны с клавиатуры и программам чтения с экрана. */}
+      <div className={opened ? 'actions opened' : 'actions'}>
         <button className="trash" onClick={() => fly('trash')}>
           В мусорку
         </button>
@@ -96,7 +109,12 @@ function Card({ post, decision, onDecide }: Omit<Props, 'onUndo'>) {
 }
 
 /** Полоска на месте поста, который смахнули. */
-function Strip({ post, decision, onDecide, onUndo }: Props & { decision: Decision }) {
+function Strip({
+  post,
+  decision,
+  onDecide,
+  onUndo,
+}: Pick<Props, 'post' | 'onDecide' | 'onUndo'> & { decision: Decision }) {
   const element = useRef<HTMLElement>(null)
   // Длинный пост сжался в полоску: без этого лента перескочила бы на несколько постов вперёд.
   useLayoutEffect(() => element.current?.scrollIntoView({ block: 'nearest' }), [])
